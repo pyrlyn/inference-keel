@@ -1,0 +1,49 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+futures-core = "0.3"
+futures-util = "0.3"
+reqwest = { version = "0.13", features = ["json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = "1"
+tokio-util = { version = "0.7", features = ["codec", "io"] }
+
+[package]
+name = "inference-keel"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "One Rust API for cloud and local AI models"
+repository = "https://github.com/pyrlyn/inference-keel"
+
+[features]
+default = []
+full = ["ollama", "openai", "anthropic", "gemini"]
+ollama = ["dep:inference-keel-ollama", "dep:reqwest"]
+openai = ["dep:inference-keel-openai", "dep:reqwest"]
+anthropic = ["dep:inference-keel-anthropic", "dep:reqwest"]
+gemini = ["dep:inference-keel-gemini", "dep:reqwest"]
+
+[dependencies]
+futures-util.workspace = true
+reqwest = { workspace = true, optional = true }
+inference-keel-core = { path = "crates/core" }
+inference-keel-ollama = { path = "crates/ollama", optional = true }
+inference-keel-openai = { path = "crates/openai", optional = true }
+inference-keel-anthropic = { path = "crates/anthropic", optional = true }
+inference-keel-gemini = { path = "crates/gemini", optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[profile.dev]
+debug = 0
+incremental = false

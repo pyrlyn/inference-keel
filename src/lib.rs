@@ -1,0 +1,311 @@
+#![forbid(unsafe_code)]
+//! Opt-in, native Rust inference adapters behind one provider-neutral client.
+
+pub use inference_keel_core::{
+    Capability, Error, EventStream, ModelInfo, Provider, ReasoningEffort, ReasoningEfforts,
+    StreamEvent, TextStream, TokenUsage,
+};
+
+use futures_util::StreamExt;
+
+pub struct Client {
+    #[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
+    cloud: reqwest::Client,
+    #[cfg(feature = "ollama")]
+    ollama: reqwest::Client,
+}
+
+impl Client {
+    pub fn new() -> Result<Self, Error> {
+        Ok(Self {
+            #[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
+            cloud: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .read_timeout(std::time::Duration::from_secs(120))
+                .build()
+                .map_err(|_| Error::InitializationFailed)?,
+            #[cfg(feature = "ollama")]
+            ollama: inference_keel_ollama::client()?,
+        })
+    }
+
+    /// Reports features implemented in this build, not live model, quota or credential status.
+    pub fn supports(&self, provider: Provider, capability: Capability) -> bool {
+        let enabled = (provider == Provider::Ollama && cfg!(feature = "ollama"))
+            || (provider == Provider::OpenAi && cfg!(feature = "openai"))
+            || (provider == Provider::Anthropic && cfg!(feature = "anthropic"))
+            || (provider == Provider::Gemini && cfg!(feature = "gemini"));
+        enabled
+            && matches!(
+                capability,
+                Capability::TextStreaming
+                    | Capability::ResponseUsage
+                    | Capability::ModelDiscovery
+                    | Capability::ReasoningEffortDiscovery
+            )
+    }
+
+    pub fn require(&self, provider: Provider, capability: Capability) -> Result<(), Error> {
+        if self.supports(provider, capability) {
+            Ok(())
+        } else {
+            Err(Error::Unsupported {
+                provider,
+                capability,
+            })
+        }
+    }
+
+    /// Lists models visible to the caller through the provider's official API.
+    pub async fn list_models(&self, provider: Provider) -> Result<Vec<ModelInfo>, Error> {
+        self.require(provider, Capability::ModelDiscovery)?;
+        match provider {
+            #[cfg(feature = "ollama")]
+            Provider::Ollama => {
+                inference_keel_ollama::list_models(&self.ollama, "http://127.0.0.1:11434/api/tags")
+                    .await
+            }
+            #[cfg(feature = "openai")]
+            Provider::OpenAi => {
+                inference_keel_openai::list_models(
+                    &self.cloud,
+                    "https://api.openai.com/v1/models",
+                    &credential(provider, "OPENAI_API_KEY")?,
+                )
+                .await
+            }
+            #[cfg(feature = "anthropic")]
+            Provider::Anthropic => {
+                inference_keel_anthropic::list_models(
+                    &self.cloud,
+                    "https://api.anthropic.com/v1/models",
+                    &credential(provider, "ANTHROPIC_API_KEY")?,
+                )
+                .await
+            }
+            #[cfg(feature = "gemini")]
+            Provider::Gemini => {
+                inference_keel_gemini::list_models(
+                    &self.cloud,
+                    "https://generativelanguage.googleapis.com/v1beta",
+                    &credential(provider, "GEMINI_API_KEY")?,
+                )
+                .await
+            }
+            _ => Err(Error::Unsupported {
+                provider,
+                capability: Capability::ModelDiscovery,
+            }),
+        }
+    }
+
+    /// Exact native effort values from provider metadata or verified docs.
+    /// None means no verified profile; an empty list means explicitly unsupported.
+    pub async fn reasoning_efforts(
+        &self,
+        provider: Provider,
+        model: &str,
+    ) -> Result<Option<ReasoningEfforts>, Error> {
+        self.require(provider, Capability::ReasoningEffortDiscovery)?;
+        validate_model(model)?;
+        match provider {
+            #[cfg(feature = "anthropic")]
+            Provider::Anthropic => {
+                inference_keel_anthropic::model_efforts(
+                    &self.cloud,
+                    "https://api.anthropic.com/v1/models",
+                    &credential(provider, "ANTHROPIC_API_KEY")?,
+                    model,
+                )
+                .await
+            }
+            #[cfg(feature = "gemini")]
+            Provider::Gemini => Ok(inference_keel_gemini::reasoning_efforts(model)),
+            #[cfg(feature = "openai")]
+            Provider::OpenAi => Ok(inference_keel_openai::reasoning_efforts(model)),
+            #[cfg(feature = "ollama")]
+            Provider::Ollama => {
+                inference_keel_ollama::reasoning_efforts(
+                    &self.ollama,
+                    "http://127.0.0.1:11434/api/show",
+                    model,
+                )
+                .await
+            }
+            _ => Err(Error::Unsupported {
+                provider,
+                capability: Capability::ReasoningEffortDiscovery,
+            }),
+        }
+    }
+
+    pub async fn stream_text(
+        &self,
+        provider: Provider,
+        model: &str,
+        prompt: &str,
+    ) -> Result<TextStream, Error> {
+        let events = self.stream(provider, model, prompt).await?;
+        Ok(Box::pin(events.filter_map(|event| async move {
+            match event {
+                Ok(StreamEvent::TextDelta(text)) => Some(Ok(text)),
+                Ok(_) => None,
+                Err(error) => Some(Err(error)),
+            }
+        })))
+    }
+
+    /// Streams data only to the chosen provider, never falling back to another service.
+    pub async fn stream(
+        &self,
+        provider: Provider,
+        model: &str,
+        prompt: &str,
+    ) -> Result<EventStream, Error> {
+        self.require(provider, Capability::TextStreaming)?;
+        validate_model(model)?;
+        if prompt.trim().is_empty() {
+            return Err(Error::EmptyPrompt);
+        }
+        match provider {
+            #[cfg(feature = "ollama")]
+            Provider::Ollama => {
+                inference_keel_ollama::stream_chat(
+                    &self.ollama,
+                    "http://127.0.0.1:11434/api/chat",
+                    model,
+                    prompt,
+                )
+                .await
+            }
+            #[cfg(feature = "openai")]
+            Provider::OpenAi => {
+                inference_keel_openai::stream_chat(
+                    &self.cloud,
+                    "https://api.openai.com/v1/responses",
+                    &credential(provider, "OPENAI_API_KEY")?,
+                    model,
+                    prompt,
+                )
+                .await
+            }
+            #[cfg(feature = "anthropic")]
+            Provider::Anthropic => {
+                inference_keel_anthropic::stream_chat(
+                    &self.cloud,
+                    "https://api.anthropic.com/v1/messages",
+                    &credential(provider, "ANTHROPIC_API_KEY")?,
+                    model,
+                    prompt,
+                )
+                .await
+            }
+            #[cfg(feature = "gemini")]
+            Provider::Gemini => {
+                inference_keel_gemini::stream_chat(
+                    &self.cloud,
+                    "https://generativelanguage.googleapis.com/v1beta",
+                    &credential(provider, "GEMINI_API_KEY")?,
+                    model,
+                    prompt,
+                )
+                .await
+            }
+            #[allow(unreachable_patterns)]
+            _ => Err(Error::Unsupported {
+                provider,
+                capability: Capability::TextStreaming,
+            }),
+        }
+    }
+}
+
+#[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
+fn credential(provider: Provider, variable: &str) -> Result<String, Error> {
+    std::env::var(variable)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or(Error::RequestFailed(provider))
+}
+
+fn validate_model(model: &str) -> Result<(), Error> {
+    if model.is_empty() || model.contains("::") || model.chars().any(char::is_whitespace) {
+        Err(Error::InvalidModel)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_local_tag_but_not_a_provider_override() {
+        assert!(validate_model("gpt-local:latest").is_ok());
+        for model in ["", " vendor", "vendor::test", "multi word"] {
+            assert_eq!(validate_model(model), Err(Error::InvalidModel));
+        }
+    }
+
+    #[test]
+    fn capabilities_follow_the_feature_selection() {
+        let client = Client::new().unwrap();
+        for (provider, enabled) in [
+            (Provider::OpenAi, cfg!(feature = "openai")),
+            (Provider::Anthropic, cfg!(feature = "anthropic")),
+            (Provider::Gemini, cfg!(feature = "gemini")),
+            (Provider::Ollama, cfg!(feature = "ollama")),
+        ] {
+            assert_eq!(
+                client.supports(provider, Capability::TextStreaming),
+                enabled
+            );
+            assert_eq!(
+                client.supports(provider, Capability::ResponseUsage),
+                enabled
+            );
+            assert_eq!(
+                client.supports(provider, Capability::ModelDiscovery),
+                enabled
+            );
+            assert_eq!(
+                client.supports(provider, Capability::ReasoningEffortDiscovery),
+                enabled
+            );
+            for capability in [
+                Capability::ToolCalls,
+                Capability::StructuredOutput,
+                Capability::AccountUsage,
+                Capability::OAuthSignIn,
+            ] {
+                assert!(!client.supports(provider, capability));
+                assert_eq!(
+                    client.require(provider, capability),
+                    Err(Error::Unsupported {
+                        provider,
+                        capability
+                    })
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_prompt_or_disabled_adapter_fails_before_network() {
+        let client = Client::new().unwrap();
+        let result = client.stream_text(Provider::Ollama, "mock", " ").await;
+        if cfg!(feature = "ollama") {
+            assert!(matches!(result, Err(Error::EmptyPrompt)));
+        } else {
+            assert!(matches!(
+                result,
+                Err(Error::Unsupported {
+                    provider: Provider::Ollama,
+                    capability: Capability::TextStreaming
+                })
+            ));
+        }
+    }
+}
