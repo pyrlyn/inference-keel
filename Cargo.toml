@@ -26,10 +26,11 @@ repository = "https://github.com/pyrlyn/inference-keel"
 
 [features]
 default = []
-full = ["ollama", "openai", "anthropic", "gemini", "account-openai", "account-anthropic"]
+full = ["ollama", "openai", "anthropic", "gemini", "account-openai", "account-anthropic", "ollama-cloud"]
 account-openai = ["openai", "inference-keel-openai/account"]
 account-anthropic = ["anthropic", "inference-keel-anthropic/account"]
 ollama = ["dep:inference-keel-ollama", "dep:reqwest"]
+ollama-cloud = ["dep:inference-keel-ollama-cloud", "dep:reqwest"]
 openai = ["dep:inference-keel-openai", "dep:reqwest"]
 anthropic = ["dep:inference-keel-anthropic", "dep:reqwest"]
 gemini = ["dep:inference-keel-gemini", "dep:reqwest"]
@@ -39,6 +40,7 @@ futures-util.workspace = true
 reqwest = { workspace = true, optional = true }
 inference-keel-core = { path = "crates/core" }
 inference-keel-ollama = { path = "crates/ollama", optional = true }
+inference-keel-ollama-cloud = { path = "crates/ollama-cloud", optional = true }
 inference-keel-openai = { path = "crates/openai", optional = true }
 inference-keel-anthropic = { path = "crates/anthropic", optional = true }
 inference-keel-gemini = { path = "crates/gemini", optional = true }

@@ -1,0 +1,17 @@
+[package]
+name = "inference-keel-ollama-cloud"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+inference-keel-core = { path = "../core" }
+inference-keel-http = { path = "../http" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+inference-keel-test-support = { path = "../test-support" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

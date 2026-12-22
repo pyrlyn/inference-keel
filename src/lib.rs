@@ -2,15 +2,22 @@
 //! Opt-in, native Rust inference adapters behind one provider-neutral client.
 
 pub use inference_keel_core::{
-    AccountCostRow, AccountUsageRow, Capability, CurrencyUnit, Error, EventStream, ModelInfo,
-    Provider, ReasoningEffort, ReasoningEfforts, ReportPage, ReportRange, ReportedAmount,
-    StreamEvent, TextStream, TokenUsage,
+    AccountCostRow, AccountUsageRow, Capability, CloudCreditBalance, CloudPeriod, CloudUsageBucket,
+    CloudUsageGranularity, CloudUsageMetrics, CloudUsageRange, CloudUsageReport, CloudUsageScope,
+    CurrencyUnit, Error, EventStream, IncludedCloudBalance, LegacyLimit, ModelInfo, Provider,
+    ReasoningEffort, ReasoningEfforts, ReportPage, ReportRange, ReportedAmount, StreamEvent,
+    TextStream, TokenUsage,
 };
 
 use futures_util::StreamExt;
 
 pub struct Client {
-    #[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
+    #[cfg(any(
+        feature = "openai",
+        feature = "anthropic",
+        feature = "gemini",
+        feature = "ollama-cloud"
+    ))]
     cloud: reqwest::Client,
     #[cfg(feature = "ollama")]
     ollama: reqwest::Client,
@@ -19,7 +26,12 @@ pub struct Client {
 impl Client {
     pub fn new() -> Result<Self, Error> {
         Ok(Self {
-            #[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
+            #[cfg(any(
+                feature = "openai",
+                feature = "anthropic",
+                feature = "gemini",
+                feature = "ollama-cloud"
+            ))]
             cloud: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(std::time::Duration::from_secs(10))
@@ -33,6 +45,13 @@ impl Client {
 
     /// Reports features implemented in this build, not live model, quota or credential status.
     pub fn supports(&self, provider: Provider, capability: Capability) -> bool {
+        if provider == Provider::OllamaCloud {
+            return cfg!(feature = "ollama-cloud")
+                && matches!(
+                    capability,
+                    Capability::RelativeAccountUsage | Capability::CreditBalance
+                );
+        }
         if matches!(
             capability,
             Capability::AccountUsage | Capability::AccountCost
@@ -142,6 +161,39 @@ impl Client {
                 capability: Capability::AccountCost,
             }),
         }
+    }
+
+    /// Read hosted Ollama usage using an explicit cloud API key. This does
+    /// not contact the local daemon and never enables paid generation.
+    pub async fn ollama_cloud_usage(
+        &self,
+        #[allow(unused_variables)] api_key: &str,
+        #[allow(unused_variables)] range: CloudUsageRange,
+        #[allow(unused_variables)] scope: CloudUsageScope,
+    ) -> Result<CloudUsageReport, Error> {
+        self.require(Provider::OllamaCloud, Capability::RelativeAccountUsage)?;
+        #[cfg(feature = "ollama-cloud")]
+        return inference_keel_ollama_cloud::usage(&self.cloud, api_key, range, scope).await;
+        #[cfg(not(feature = "ollama-cloud"))]
+        Err(Error::Unsupported {
+            provider: Provider::OllamaCloud,
+            capability: Capability::RelativeAccountUsage,
+        })
+    }
+
+    /// Read remaining hosted Ollama credits with a caller-supplied API key.
+    pub async fn ollama_cloud_balance(
+        &self,
+        #[allow(unused_variables)] api_key: &str,
+    ) -> Result<CloudCreditBalance, Error> {
+        self.require(Provider::OllamaCloud, Capability::CreditBalance)?;
+        #[cfg(feature = "ollama-cloud")]
+        return inference_keel_ollama_cloud::balance(&self.cloud, api_key).await;
+        #[cfg(not(feature = "ollama-cloud"))]
+        Err(Error::Unsupported {
+            provider: Provider::OllamaCloud,
+            capability: Capability::CreditBalance,
+        })
     }
 
     /// Lists models visible to the caller through the provider's official API.
@@ -477,6 +529,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn hosted_ollama_account_capabilities_never_leak_to_local_provider() {
+        let client = Client::new().unwrap();
+        let cloud = Provider::OllamaCloud;
+        let enabled = cfg!(feature = "ollama-cloud");
+        for capability in [Capability::RelativeAccountUsage, Capability::CreditBalance] {
+            assert_eq!(client.supports(cloud, capability), enabled);
+            assert!(!client.supports(Provider::Ollama, capability));
+        }
+        for capability in [
+            Capability::TextStreaming,
+            Capability::ModelDiscovery,
+            Capability::AccountUsage,
+            Capability::AccountCost,
+            Capability::ResponseUsage,
+            Capability::ReasoningEffort,
+        ] {
+            assert!(!client.supports(cloud, capability));
+        }
+        let expected = if enabled {
+            Error::MissingCloudCredential(cloud)
+        } else {
+            Error::Unsupported {
+                provider: cloud,
+                capability: Capability::RelativeAccountUsage,
+            }
+        };
+        assert_eq!(
+            client
+                .ollama_cloud_usage("", CloudUsageRange::Hours24, CloudUsageScope::Personal)
+                .await,
+            Err(expected)
+        );
+        let expected = if enabled {
+            Error::MissingCloudCredential(cloud)
+        } else {
+            Error::Unsupported {
+                provider: cloud,
+                capability: Capability::CreditBalance,
+            }
+        };
+        assert_eq!(client.ollama_cloud_balance("").await, Err(expected));
     }
 
     #[tokio::test]

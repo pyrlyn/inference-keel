@@ -548,6 +548,7 @@ dependencies = [
  "inference-keel-core",
  "inference-keel-gemini",
  "inference-keel-ollama",
+ "inference-keel-ollama-cloud",
  "inference-keel-openai",
  "reqwest",
  "tokio",
@@ -613,6 +614,20 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "inference-keel-ollama-cloud"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "inference-keel-core",
+ "inference-keel-http",
+ "inference-keel-test-support",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
