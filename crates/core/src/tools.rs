@@ -28,3 +28,18 @@ pub struct FunctionCall {
     /// Complete JSON object text, not independently schema-validated.
     pub arguments_json: String,
 }
+
+/// Explicit result provided by the caller, never executed by the SDK.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FunctionResult {
+    pub call_id: String,
+    pub output: String,
+}
+
+/// Completed inference step. Call proposals are untrusted model output.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ToolTurn {
+    pub text: String,
+    pub calls: Vec<FunctionCall>,
+    pub usage: Option<crate::TokenUsage>,
+}

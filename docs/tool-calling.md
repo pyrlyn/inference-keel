@@ -51,21 +51,69 @@ emitted in output order before final usage. Text deltas remain incremental.
 The adapter bounds each call's argument length to 1 MiB and at most 128
 calls. Arguments must be a JSON object; values are not otherwise interpreted.
 
-The `call_id` is the correlation ID for a subsequent function result;
-`item_id` identifies the streamed item. Submitting results or continuing
-multi-turn tool execution is deliberately **not yet implemented**: with
-`store: false`, a proper continuation also needs the complete replayable
-response items, including model reasoning data where applicable. No
-provider-hosted execution, shell access, automatic tool execution, arbitrary
-tool endpoints or built-in tools are exposed.
+## Explicit result continuation
+
+The streaming method above is for proposals only and does not retain replay
+state. For multi-step function calling, use the separate **completed-turn**
+(non-streaming) API. The SDK keeps an opaque, in-memory history and never
+runs the functions itself:
+
+```rust,no_run
+use inference_keel::{Client, FunctionResult, Provider, ToolRequest};
+
+async fn continue_once(
+    client: &Client,
+    key: &str,
+    request: ToolRequest<'_>,
+    results_from_application: impl FnOnce(&inference_keel::ToolTurn) -> Vec<FunctionResult>,
+) -> Result<(), inference_keel::Error> {
+    let mut conversation = client.start_tool_conversation(Provider::OpenAi, key, request).await?;
+    if !conversation.turn().calls.is_empty() {
+        // The application validates and authorizes every proposed function and
+        // supplies the actual results. The SDK performs no tool execution.
+        let results = results_from_application(conversation.turn());
+        let next = client.submit_tool_results(&mut conversation, key, &results).await?;
+        // Inspect next.calls; explicitly repeat if the model requests more.
+        let _ = next;
+    }
+    Ok(())
+}
+```
+
+Use `Capability::ToolResults` to test adapter support. Supply the same
+authorized inference account key explicitly on every turn; no credential is
+stored. `FunctionResult.call_id` must match a pending call's **call ID**, not its
+output item ID. Exactly one result per call is required. Missing, duplicate,
+unknown or stale results fail before sending HTTP. Results may arrive in
+any order; requests preserve the original call order. A failed request
+leaves the previous turn intact, so callers can decide whether to retry the
+same results (no implicit retry or repeated tool execution, and retries may
+still incur inference charges).
+
+Every request uses `store: false` and requests encrypted reasoning content.
+The original user input, unchanged tool definitions and complete returned
+message, function-call and reasoning items are replayed in their exact
+order, followed by result items. This preserves assistant phase and encrypted
+reasoning without exposing either the replay object or reasoning internals.
+Unknown item types or absent encrypted reasoning data fail explicitly rather
+than silently dropping context or switching to server storage.
+The serialized request and retained history are bounded at 4 MiB;
+the shared HTTP JSON reader caps responses at 8 MiB. The local conversation is
+not serializable, is not logged, and can be dropped when finished. It is not
+a guarantee about provider retention policy beyond the documented request
+setting. No arbitrary user-configurable endpoint, provider-hosted execution,
+built-in tools, or arbitrary new user turns are implemented here.
 
 Official sources:
 - [Function calling and streaming](https://developers.openai.com/api/docs/guides/function-calling)
 - [Responses streaming event reference](https://developers.openai.com/api/reference/resources/responses/streaming-events)
 - [Create Responses: function tool schema](https://developers.openai.com/api/reference/resources/responses/methods/create)
+- [Stateless conversation history](https://developers.openai.com/api/docs/guides/conversation-state)
 - [Stateless reasoning and function-call continuation](https://developers.openai.com/api/docs/guides/reasoning)
 
 Synthetic loopback HTTP fixtures exercise authorization, native tool JSON,
 interleaved calls, fragmented Unicode argument text, correlation, mismatch,
 invalid JSON, unknown tools and failed/incomplete responses. No live paid
 provider request is made by these tests.
+
+Completed-turn loopback fixtures also verify exact replay of original prompt, function definitions, assistant phase, opaque encrypted reasoning, multiple results in call order, malformed/unsupported output and caller-controlled retry; no live credentials are used.

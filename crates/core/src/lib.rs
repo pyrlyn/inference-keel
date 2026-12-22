@@ -24,6 +24,7 @@ pub enum Capability {
     ReasoningEffortDiscovery,
     ReasoningEffort,
     ToolCalls,
+    ToolResults,
     StructuredOutput,
     ResponseUsage,
     AccountUsage,
@@ -48,6 +49,8 @@ pub enum Error {
     MissingAdminCredential(Provider),
     MissingCloudCredential(Provider),
     InvalidToolDefinition,
+    InvalidToolResults,
+    ToolContextTooLarge,
     InvalidModel,
     EmptyPrompt,
     RequestFailed(Provider),
@@ -74,6 +77,12 @@ impl fmt::Display for Error {
             }
             Self::MissingCloudCredential(p) => {
                 write!(f, "supply an explicit cloud credential for {p:?}")
+            }
+            Self::InvalidToolResults => {
+                f.write_str("provide exactly one result per pending function call")
+            }
+            Self::ToolContextTooLarge => {
+                f.write_str("tool conversation exceeds the SDK context limit")
             }
             Self::InvalidToolDefinition => {
                 f.write_str("invalid or duplicate function tool definition")

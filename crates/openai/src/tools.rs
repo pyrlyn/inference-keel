@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 
-const MAX_CALLS: usize = 128;
+pub(super) const MAX_CALLS: usize = 128;
 const MAX_ARGUMENT_BYTES: usize = 1024 * 1024;
 const FAILURE: Error = Error::StreamFailed(PROVIDER);
 
@@ -187,7 +187,7 @@ impl Calls {
 }
 
 impl Item {
-    fn into_call(self) -> Result<FunctionCall, Error> {
+    pub(super) fn into_call(self) -> Result<FunctionCall, Error> {
         let required = |value: Option<String>| value.filter(|s| !s.is_empty()).ok_or(FAILURE);
         let arguments_json = self
             .arguments
@@ -202,7 +202,7 @@ impl Item {
     }
 }
 
-fn json_object(value: &str) -> bool {
+pub(super) fn json_object(value: &str) -> bool {
     serde_json::from_str::<Value>(value).is_ok_and(|v| v.is_object())
 }
 
