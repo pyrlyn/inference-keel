@@ -448,3 +448,162 @@ mod effort_wire_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod effort_http_tests {
+    use super::*;
+    use futures_util::StreamExt;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        time::{Duration, timeout},
+    };
+
+    async fn read_request(socket: &mut TcpStream) -> (String, String, Vec<u8>) {
+        let mut bytes = Vec::new();
+        loop {
+            if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = std::str::from_utf8(&bytes[..end]).unwrap().to_owned();
+                let len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                if bytes.len() >= end + 4 + len {
+                    return (
+                        headers.lines().next().unwrap().into(),
+                        headers,
+                        bytes[end + 4..end + 4 + len].to_vec(),
+                    );
+                }
+            }
+            let mut buf = [0; 1024];
+            let n = socket.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            bytes.extend_from_slice(&buf[..n]);
+            assert!(bytes.len() < 16384);
+        }
+    }
+    async fn respond(socket: &mut TcpStream, ctype: &str, body: &str) {
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        socket.write_all(header.as_bytes()).await.unwrap();
+        socket.write_all(body.as_bytes()).await.unwrap();
+        socket.shutdown().await.unwrap();
+    }
+    #[tokio::test]
+    async fn explicit_effort_reaches_native_http_request_and_streams() {
+        timeout(Duration::from_secs(5), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (line, headers, body) = read_request(&mut socket).await;
+                assert_eq!(line, "GET /v1/models/fixture-claude HTTP/1.1");
+                assert!(headers.contains("x-api-key: synthetic-key"));
+                assert!(headers.contains("anthropic-version: 2026-10-21"));
+                assert!(body.is_empty());
+                respond(
+                    &mut socket,
+                    "application/json",
+                    r#"{"capabilities":{"effort":{"supported":true,"high":{"supported":true}}}}"#,
+                )
+                .await;
+
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (line, headers, body) = read_request(&mut socket).await;
+                assert_eq!(line, "POST /v1/messages HTTP/1.1");
+                assert!(
+                    headers
+                        .to_ascii_lowercase()
+                        .contains("anthropic-version: 2026-10-21")
+                );
+                let body = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+                assert_eq!(body["output_config"], serde_json::json!({"effort":"high"}));
+                respond(
+                    &mut socket,
+                    "text/event-stream",
+                    r#"data: {"type":"message_start","message":{}}
+
+data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"fixture"}}
+
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}
+
+data: {"type":"message_stop"}
+
+"#,
+                )
+                .await;
+            });
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap();
+            let events = stream_chat_with_effort(
+                &client,
+                &format!("{base}/v1/messages"),
+                "synthetic-key",
+                "fixture-claude",
+                "prompt",
+                &ReasoningEffort::Named("high".into()),
+                &format!("{base}/v1/models"),
+            )
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+            assert_eq!(events, [Ok(StreamEvent::TextDelta("fixture".into()))]);
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn metadata_rejects_invalid_effort_before_generation() {
+        timeout(Duration::from_secs(5), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (line, _, _) = read_request(&mut socket).await;
+                assert_eq!(line, "GET /v1/models/fixture-claude HTTP/1.1");
+                respond(
+                    &mut socket,
+                    "application/json",
+                    r#"{"capabilities":{"effort":{"supported":true,"low":{"supported":true}}}}"#,
+                )
+                .await;
+                // Closing the listener prevents any generation call from succeeding.
+            });
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap();
+            let result = stream_chat_with_effort(
+                &client,
+                &format!("{base}/v1/messages"),
+                "synthetic-key",
+                "fixture-claude",
+                "prompt",
+                &ReasoningEffort::Named("high".into()),
+                &format!("{base}/v1/models"),
+            )
+            .await;
+            assert!(matches!(
+                result,
+                Err(Error::InvalidReasoningEffort(PROVIDER))
+            ));
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+}

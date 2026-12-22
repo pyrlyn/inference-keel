@@ -36,3 +36,8 @@ Anthropic and Ollama query fresh model metadata before inference.
 Anthropic effort controls the whole response, independent of the thinking
 mode; no adaptive-thinking mode is implicitly enabled. No token budget is
 inferred or changed by this setting.
+
+Offline loopback tests exercise the real adapter request and streaming path on
+all four providers, including a fresh discovery request for Anthropic and
+Ollama and rejecting an unsupported setting before generation. These are
+synthetic transport tests, not live model inference.

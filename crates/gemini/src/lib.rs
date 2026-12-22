@@ -397,3 +397,75 @@ mod effort_wire_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod effort_http_tests {
+    use super::*;
+    use futures_util::StreamExt;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        time::{Duration, timeout},
+    };
+
+    async fn read_request(socket: &mut TcpStream) -> (String, String, Vec<u8>) {
+        let mut bytes = Vec::new();
+        loop {
+            if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = std::str::from_utf8(&bytes[..end]).unwrap().to_owned();
+                let len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                if bytes.len() >= end + 4 + len {
+                    return (
+                        headers.lines().next().unwrap().into(),
+                        headers,
+                        bytes[end + 4..end + 4 + len].to_vec(),
+                    );
+                }
+            }
+            let mut buf = [0; 1024];
+            let n = socket.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            bytes.extend_from_slice(&buf[..n]);
+            assert!(bytes.len() < 16384);
+        }
+    }
+    async fn respond(socket: &mut TcpStream, ctype: &str, body: &str) {
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        socket.write_all(header.as_bytes()).await.unwrap();
+        socket.write_all(body.as_bytes()).await.unwrap();
+        socket.shutdown().await.unwrap();
+    }
+    #[tokio::test]
+    async fn explicit_effort_reaches_native_http_request_and_streams() {
+        timeout(Duration::from_secs(5),async {
+            let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base=format!("http://{}",listener.local_addr().unwrap());
+            let server=tokio::spawn(async move {
+
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (line, headers, body) = read_request(&mut socket).await;
+                assert_eq!(line,"POST /v1beta/models/gemini-3-flash-preview:streamGenerateContent?alt=sse HTTP/1.1");
+                assert!(headers.to_ascii_lowercase().contains("x-goog-api-key: synthetic-key"));
+                let body=serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+                assert_eq!(body["generationConfig"],serde_json::json!({"thinkingConfig":{"thinkingLevel":"HIGH"}}));
+                respond(&mut socket, "text/event-stream", r#"data: {"candidates":[{"content":{"parts":[{"text":"fixture"}]},"finishReason":"STOP"}]}
+
+"#).await;
+            });
+            let client=reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+            let events=stream_chat_with_effort(&client, &format!("{base}/v1beta"), "synthetic-key", "gemini-3-flash-preview", "prompt", &ReasoningEffort::Named("high".into())).await.unwrap().collect::<Vec<_>>().await;
+            assert_eq!(events,[Ok(StreamEvent::TextDelta("fixture".into()))]);
+            server.await.unwrap();
+        }).await.unwrap();
+    }
+}
