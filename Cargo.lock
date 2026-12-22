@@ -545,6 +545,7 @@ dependencies = [
  "futures-util",
  "inference-keel-core",
  "inference-keel-http",
+ "inference-keel-test-support",
  "reqwest",
  "serde",
  "serde_json",
@@ -565,6 +566,7 @@ dependencies = [
  "futures-util",
  "inference-keel-core",
  "inference-keel-http",
+ "inference-keel-test-support",
  "reqwest",
  "serde",
  "serde_json",
@@ -578,6 +580,7 @@ dependencies = [
  "futures-util",
  "inference-keel-core",
  "reqwest",
+ "serde_json",
  "tokio",
  "tokio-util",
 ]
@@ -588,6 +591,7 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "inference-keel-core",
+ "inference-keel-test-support",
  "reqwest",
  "serde",
  "serde_json",
@@ -602,6 +606,17 @@ dependencies = [
  "futures-util",
  "inference-keel-core",
  "inference-keel-http",
+ "inference-keel-test-support",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "inference-keel-test-support"
+version = "0.1.0"
+dependencies = [
  "reqwest",
  "serde",
  "serde_json",

@@ -62,6 +62,20 @@ fn parse(
     })
 }
 
+/// Native OpenAI and Anthropic request wrappers both use { "effort": name }.
+/// Model-level support is validated by the caller before constructing the wire object.
+pub fn named_effort_json(
+    provider: Provider,
+    effort: &inference_keel_core::ReasoningEffort,
+) -> Result<serde_json::Value, Error> {
+    match effort {
+        inference_keel_core::ReasoningEffort::Named(value) => {
+            Ok(serde_json::json!({"effort":value}))
+        }
+        _ => Err(Error::InvalidReasoningEffort(provider)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
