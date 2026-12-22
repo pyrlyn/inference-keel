@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 use futures_util::{StreamExt, TryStreamExt, stream};
-use inference_keel_core::{Error, EventStream, Provider, StreamEvent, TokenUsage};
+use inference_keel_core::{Error, EventStream, Provider, StreamEvent, TokenUsage, ToolRequest};
+use inference_keel_http::complete_calls::CompleteCalls;
 use serde::{Deserialize, Serialize};
-use std::{io, time::Duration};
+use std::{collections::VecDeque, io, time::Duration};
+mod tools;
 use tokio_util::{
     codec::{FramedRead, LinesCodec},
     io::StreamReader,
@@ -15,6 +17,8 @@ const MAX_LINE_BYTES: usize = 1024 * 1024;
 struct Request<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     think: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Vec<serde_json::Value>>,
     model: &'a str,
     stream: bool,
     messages: [Message<'a>; 1],
@@ -29,6 +33,7 @@ struct Message<'a> {
 #[derive(Deserialize)]
 struct Frame {
     done: Option<bool>,
+    done_reason: Option<String>,
     message: Option<OutputMessage>,
     prompt_eval_count: Option<u64>,
     eval_count: Option<u64>,
@@ -37,7 +42,10 @@ struct Frame {
 
 #[derive(Deserialize)]
 struct OutputMessage {
-    content: String,
+    content: Option<String>,
+    role: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<tools::WireCall>,
 }
 
 pub fn client() -> Result<reqwest::Client, Error> {
@@ -84,6 +92,7 @@ fn effort_wire(effort: &ReasoningEffort) -> Result<serde_json::Value, Error> {
 fn request<'a>(model: &'a str, prompt: &'a str, wire: Option<serde_json::Value>) -> Request<'a> {
     Request {
         think: wire,
+        tools: None,
         model,
         stream: true,
         messages: [Message {
@@ -100,9 +109,35 @@ async fn stream_chat_inner(
     prompt: &str,
     wire: Option<serde_json::Value>,
 ) -> Result<EventStream, Error> {
+    send(http, endpoint, request(model, prompt, wire), None).await
+}
+
+/// Proposes function calls from a native local, loopback-only Ollama endpoint.
+pub async fn stream_with_tools(
+    http: &reqwest::Client,
+    endpoint: &str,
+    input: ToolRequest<'_>,
+) -> Result<EventStream, Error> {
+    let mut body = request(input.model, input.prompt, None);
+    body.tools = Some(tools::definitions(input.tools)?);
+    let endpoint = tools::local_endpoint(endpoint)?;
+    let calls = CompleteCalls::new(
+        input.tools.iter().map(|tool| tool.name.clone()),
+        Error::StreamFailed(PROVIDER),
+        "ollama-local-",
+    );
+    send(http, endpoint.as_str(), body, Some(calls)).await
+}
+
+async fn send(
+    http: &reqwest::Client,
+    endpoint: &str,
+    body: Request<'_>,
+    calls: Option<CompleteCalls>,
+) -> Result<EventStream, Error> {
     let response = http
         .post(endpoint)
-        .json(&request(model, prompt, wire))
+        .json(&body)
         .send()
         .await
         .map_err(|_| Error::RequestFailed(PROVIDER))?;
@@ -115,49 +150,76 @@ async fn stream_chat_inner(
         LinesCodec::new_with_max_length(MAX_LINE_BYTES),
     );
     let frames = stream::try_unfold(
-        (lines, false, None),
-        |(mut lines, complete, pending)| async move {
-            if let Some(pending) = pending {
-                return Ok(Some((pending, (lines, complete, None))));
-            }
-            if complete {
-                return Ok(None);
-            }
+        (lines, false, VecDeque::new(), calls),
+        |(mut lines, mut complete, mut pending, mut calls)| async move {
+            let failure = Error::StreamFailed(PROVIDER);
             loop {
+                if let Some(event) = pending.pop_front() {
+                    return Ok(Some((event, (lines, complete, pending, calls))));
+                }
+                // Text-only API preserves the existing done-frame contract.
+                if complete {
+                    return Ok(None);
+                }
                 let line = lines
                     .next()
                     .await
                     .transpose()
-                    .map_err(|_| Error::StreamFailed(PROVIDER))?
-                    .ok_or(Error::StreamFailed(PROVIDER))?;
+                    .map_err(|_| failure)?
+                    .ok_or(failure)?;
                 if line.is_empty() {
                     continue;
                 }
-                let frame: Frame =
-                    serde_json::from_str(&line).map_err(|_| Error::StreamFailed(PROVIDER))?;
+                let frame: Frame = serde_json::from_str(&line).map_err(|_| failure)?;
                 if frame.error.is_some() {
-                    return Err(Error::StreamFailed(PROVIDER));
+                    return Err(failure);
                 }
-                let done = frame.done.ok_or(Error::StreamFailed(PROVIDER))?;
-                let text = frame
-                    .message
-                    .map(|m| m.content)
-                    .filter(|s| !s.is_empty())
-                    .map(StreamEvent::TextDelta);
+                let done = frame.done.ok_or(failure)?;
+                if let Some(message) = frame.message {
+                    if !message.tool_calls.is_empty() {
+                        let buffer = calls.as_mut().ok_or(failure)?;
+                        if message
+                            .role
+                            .as_deref()
+                            .is_some_and(|role| role != "assistant")
+                        {
+                            return Err(failure);
+                        }
+                        for call in message.tool_calls {
+                            call.push(buffer)?;
+                        }
+                    }
+                    if calls.is_none() && message.content.is_none() {
+                        return Err(failure);
+                    }
+                    if let Some(text) = message.content.filter(|value| !value.is_empty()) {
+                        pending.push_back(StreamEvent::TextDelta(text));
+                    }
+                }
                 if done {
-                    let usage = (frame.prompt_eval_count.is_some() || frame.eval_count.is_some())
-                        .then_some(StreamEvent::Usage(TokenUsage {
+                    if let Some(buffer) = calls.take() {
+                        if frame
+                            .done_reason
+                            .as_deref()
+                            .is_some_and(|reason| reason != "stop")
+                        {
+                            return Err(failure);
+                        }
+                        // A completed tool proposal is released only after a clean EOF.
+                        while let Some(line) = lines.next().await {
+                            if !line.map_err(|_| failure)?.is_empty() {
+                                return Err(failure);
+                            }
+                        }
+                        pending.extend(buffer.finish());
+                    }
+                    if frame.prompt_eval_count.is_some() || frame.eval_count.is_some() {
+                        pending.push_back(StreamEvent::Usage(TokenUsage {
                             input_tokens: frame.prompt_eval_count,
                             output_tokens: frame.eval_count,
                         }));
-                    return Ok(match (text, usage) {
-                        (Some(text), pending) => Some((text, (lines, true, pending))),
-                        (None, Some(usage)) => Some((usage, (lines, true, None))),
-                        (None, None) => None,
-                    });
-                }
-                if let Some(text) = text {
-                    return Ok(Some((text, (lines, false, None))));
+                    }
+                    complete = true;
                 }
             }
         },

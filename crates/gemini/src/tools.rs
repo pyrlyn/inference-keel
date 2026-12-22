@@ -1,9 +1,9 @@
 use super::STREAM_FAILED;
 use inference_keel_core::{Error, FunctionCall, FunctionTool, StreamEvent};
-use inference_keel_http::{MAX_FUNCTION_ARGUMENT_BYTES, MAX_FUNCTION_CALLS};
+use inference_keel_http::complete_calls::CompleteCalls;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 
 pub(super) fn definitions(tools: &[FunctionTool]) -> Result<Value, Error> {
     let schemas = inference_keel_http::function_schemas(tools)?;
@@ -37,67 +37,23 @@ pub(super) struct WireCall {
     args: Value,
 }
 
-pub(super) struct Calls {
-    allowed: HashSet<String>,
-    ids: HashSet<String>,
-    pending: Vec<FunctionCall>,
-    bytes: usize,
-}
+pub(super) struct Calls(CompleteCalls);
 
 impl Calls {
     pub fn new(tools: &[FunctionTool]) -> Self {
         Self::from_names(tools.iter().map(|tool| tool.name.clone()))
     }
-
     pub fn from_names(names: impl Iterator<Item = String>) -> Self {
-        Self {
-            allowed: names.collect(),
-            ids: HashSet::new(),
-            pending: Vec::new(),
-            bytes: 0,
-        }
+        Self(CompleteCalls::new(names, STREAM_FAILED, "gemini-local-"))
     }
-
     pub fn push(&mut self, call: WireCall) -> Result<(), Error> {
-        if self.pending.len() >= MAX_FUNCTION_CALLS
-            || !self.allowed.contains(&call.name)
-            || !call.args.is_object()
-        {
-            return Err(STREAM_FAILED);
-        }
-        let arguments_json = call.args.to_string();
-        self.bytes = self.bytes.saturating_add(arguments_json.len());
-        if arguments_json.len() > MAX_FUNCTION_ARGUMENT_BYTES
-            || self.bytes > 4 * MAX_FUNCTION_ARGUMENT_BYTES
-        {
-            return Err(STREAM_FAILED);
-        }
-        // Gemini may omit its wire ID. Only a stream-local correlation handle
-        // is assigned in this case, never a provider ID or a replay token.
-        let id = call
-            .id
-            .unwrap_or_else(|| format!("gemini-local-{}", self.pending.len()));
-        if id.is_empty() || id.len() > 1024 || !self.ids.insert(id.clone()) {
-            return Err(STREAM_FAILED);
-        }
-        self.pending.push(FunctionCall {
-            item_id: id.clone(),
-            call_id: id,
-            name: call.name,
-            arguments_json,
-        });
-        Ok(())
+        self.0.push(call.id, call.name, call.args)
     }
-
     pub fn into_calls(self) -> Vec<FunctionCall> {
-        self.pending
+        self.0.into_calls()
     }
-
     pub fn finish(self) -> VecDeque<StreamEvent> {
-        self.into_calls()
-            .into_iter()
-            .map(StreamEvent::ToolCall)
-            .collect()
+        self.0.finish()
     }
 }
 

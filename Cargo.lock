@@ -609,6 +609,7 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "inference-keel-core",
+ "inference-keel-http",
  "inference-keel-test-support",
  "reqwest",
  "serde",

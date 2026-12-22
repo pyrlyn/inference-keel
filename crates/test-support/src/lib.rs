@@ -12,6 +12,7 @@ use tokio::{
 pub struct Exchange<'a> {
     request_line: &'a str,
     headers: Vec<(&'a str, &'a str)>,
+    absent_headers: Vec<&'a str>,
     body_fields: Option<Value>,
     response_type: &'a str,
     response_body: Cow<'a, str>,
@@ -25,6 +26,7 @@ impl<'a> Exchange<'a> {
         Self {
             request_line,
             headers: Vec::new(),
+            absent_headers: Vec::new(),
             body_fields: None,
             response_type,
             response_body: response_body.into(),
@@ -32,6 +34,10 @@ impl<'a> Exchange<'a> {
     }
     pub fn header(mut self, name: &'a str, value: &'a str) -> Self {
         self.headers.push((name, value));
+        self
+    }
+    pub fn absent_header(mut self, name: &'a str) -> Self {
+        self.absent_headers.push(name);
         self
     }
     /// Match each listed top-level JSON field against the actual body.
@@ -50,6 +56,14 @@ impl<'a> Exchange<'a> {
                     .split_once(':')
                     .is_some_and(|(k, v)| k.eq_ignore_ascii_case(name) && v.trim() == value)),
                 "missing expected fixture header {name}"
+            );
+        }
+        for name in self.absent_headers {
+            assert!(
+                !headers.lines().skip(1).any(|line| line
+                    .split_once(':')
+                    .is_some_and(|(key, _)| key.eq_ignore_ascii_case(name))),
+                "unexpected fixture header {name}"
             );
         }
         if let Some(fields) = self.body_fields {

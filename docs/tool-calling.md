@@ -1,6 +1,6 @@
 # Function-call proposals and continuation
 
-With the `openai`, `anthropic` or `gemini` feature, `Capability::ToolCalls`
+With the `openai`, `anthropic`, `gemini` or `ollama` feature, `Capability::ToolCalls`
 reports an implemented provider adapter, not a guarantee that a specific
 model or account supports tools. All other adapters return
 `Error::Unsupported`. OpenAI, Anthropic and Gemini support `Capability::ToolResults`.
@@ -117,6 +117,34 @@ credential storage or paid API test.
 Official sources:
 - [GenerateContent and candidate terminal reasons](https://aistudio.google.com/api-reference/generate-content)
 - [Content parts, FunctionCall, FunctionResponse and function declarations](https://aistudio.google.com/api-reference/caching)
+
+## Ollama (local only)
+
+The `ollama` feature supports native `stream_with_tools(Provider::Ollama, ...)`
+on the loopback `/api/chat` endpoint. The SDK sends no API key, uses no proxy
+or Cloud fallback, and does not download models. Choose an installed local
+model with tool support; daemon-level model routing is outside this SDK.
+The request uses native `type: "function"` and `function.parameters`.
+Set `strict: false` because strict enforcement is not documented.
+
+Complete native `message.tool_calls` objects are collected in arrival order,
+with object-valued arguments. A supplied native ID is retained; omitted IDs
+receive separate stream-local `ollama-local-N` handles, never wire IDs.
+The optional native index is not a globally unique call identifier.
+Duplicate/colliding IDs, unknown functions and malformed arguments fail
+closed. Calls are released only after `done: true` (if specified,
+`done_reason: "stop"`) and clean EOF. Text stays incremental and thinking
+is not exposed. Final prompt/evaluation token counts remain optional.
+The shared buffer limits calls to 128, individual argument objects to
+1 MiB and aggregate arguments to 4 MiB; NDJSON lines are also bounded.
+
+Result continuation remains unsupported in Ollama; proposals are not
+replay tokens and the SDK never executes tools. Separate Ollama Cloud
+account capabilities are unchanged.
+
+Official sources: [native chat](https://docs.ollama.com/api/chat),
+[streamed tool calling](https://docs.ollama.com/capabilities/tool-calling),
+[native wire types](https://github.com/ollama/ollama/blob/main/api/types.go).
 
 ## Explicit result continuation
 
