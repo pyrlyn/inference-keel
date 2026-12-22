@@ -15,18 +15,24 @@ use futures_util::StreamExt;
 /// Opaque, completed-turn conversation. Raw output items and credentials are
 /// never exposed or persisted. Only enabled adapters can construct one.
 pub struct ToolConversation {
+    inner: ConversationAdapter,
+}
+
+enum ConversationAdapter {
     #[cfg(feature = "openai")]
-    inner: inference_keel_openai::conversation::Conversation,
-    #[cfg(not(feature = "openai"))]
-    _unavailable: std::convert::Infallible,
+    OpenAi(inference_keel_openai::conversation::Conversation),
+    #[cfg(feature = "anthropic")]
+    Anthropic(inference_keel_anthropic::conversation::Conversation),
 }
 
 impl ToolConversation {
     pub fn turn(&self) -> &ToolTurn {
-        #[cfg(feature = "openai")]
-        return self.inner.turn();
-        #[cfg(not(feature = "openai"))]
-        match self._unavailable {}
+        match self.inner {
+            #[cfg(feature = "openai")]
+            ConversationAdapter::OpenAi(ref conversation) => conversation.turn(),
+            #[cfg(feature = "anthropic")]
+            ConversationAdapter::Anthropic(ref conversation) => conversation.turn(),
+        }
     }
 }
 
@@ -78,12 +84,9 @@ impl Client {
             return (provider == Provider::OpenAi && cfg!(feature = "account-openai"))
                 || (provider == Provider::Anthropic && cfg!(feature = "account-anthropic"));
         }
-        if capability == Capability::ToolCalls {
+        if matches!(capability, Capability::ToolCalls | Capability::ToolResults) {
             return (provider == Provider::OpenAi && cfg!(feature = "openai"))
                 || (provider == Provider::Anthropic && cfg!(feature = "anthropic"));
-        }
-        if capability == Capability::ToolResults {
-            return provider == Provider::OpenAi && cfg!(feature = "openai");
         }
         let enabled = (provider == Provider::Ollama && cfg!(feature = "ollama"))
             || (provider == Provider::OpenAi && cfg!(feature = "openai"))
@@ -370,17 +373,39 @@ impl Client {
     ) -> Result<ToolConversation, Error> {
         self.require(provider, Capability::ToolResults)?;
         validate_model(request.model)?;
-        #[cfg(feature = "openai")]
-        return Ok(ToolConversation {
-            inner: inference_keel_openai::conversation::Conversation::start(
-                &self.cloud,
-                "https://api.openai.com/v1/responses",
-                api_key,
-                request,
-            )
-            .await?,
-        });
-        #[cfg(not(feature = "openai"))]
+        #[cfg(any(feature = "openai", feature = "anthropic"))]
+        {
+            let inner = match provider {
+                #[cfg(feature = "openai")]
+                Provider::OpenAi => ConversationAdapter::OpenAi(
+                    inference_keel_openai::conversation::Conversation::start(
+                        &self.cloud,
+                        "https://api.openai.com/v1/responses",
+                        api_key,
+                        request,
+                    )
+                    .await?,
+                ),
+                #[cfg(feature = "anthropic")]
+                Provider::Anthropic => ConversationAdapter::Anthropic(
+                    inference_keel_anthropic::conversation::Conversation::start(
+                        &self.cloud,
+                        "https://api.anthropic.com/v1/messages",
+                        api_key,
+                        request,
+                    )
+                    .await?,
+                ),
+                _ => {
+                    return Err(Error::Unsupported {
+                        provider,
+                        capability: Capability::ToolResults,
+                    });
+                }
+            };
+            Ok(ToolConversation { inner })
+        }
+        #[cfg(not(any(feature = "openai", feature = "anthropic")))]
         Err(Error::Unsupported {
             provider,
             capability: Capability::ToolResults,
@@ -394,21 +419,32 @@ impl Client {
         #[allow(unused_variables)] api_key: &str,
         #[allow(unused_variables)] results: &[FunctionResult],
     ) -> Result<&'a ToolTurn, Error> {
-        #[cfg(feature = "openai")]
-        return conversation
-            .inner
-            .submit(
-                &self.cloud,
-                "https://api.openai.com/v1/responses",
-                api_key,
-                results,
-            )
-            .await;
-        #[cfg(not(feature = "openai"))]
-        Err(Error::Unsupported {
-            provider: Provider::OpenAi,
-            capability: Capability::ToolResults,
-        })
+        match &mut conversation.inner {
+            #[cfg(feature = "openai")]
+            ConversationAdapter::OpenAi(conversation) => {
+                conversation
+                    .submit(
+                        &self.cloud,
+                        "https://api.openai.com/v1/responses",
+                        api_key,
+                        results,
+                    )
+                    .await
+            }
+            #[cfg(feature = "anthropic")]
+            ConversationAdapter::Anthropic(conversation) => {
+                conversation
+                    .submit(
+                        &self.cloud,
+                        "https://api.anthropic.com/v1/messages",
+                        api_key,
+                        results,
+                    )
+                    .await
+            }
+            #[cfg(not(any(feature = "openai", feature = "anthropic")))]
+            _ => unreachable!("there is no enabled tool conversation adapter"),
+        }
     }
 
     /// Streams data only to the chosen provider, never falling back to another service.
@@ -664,9 +700,7 @@ mod tests {
         ] {
             for capability in [Capability::ToolCalls, Capability::ToolResults] {
                 let enabled = (provider == Provider::OpenAi && cfg!(feature = "openai"))
-                    || (provider == Provider::Anthropic
-                        && cfg!(feature = "anthropic")
-                        && capability == Capability::ToolCalls);
+                    || (provider == Provider::Anthropic && cfg!(feature = "anthropic"));
                 assert_eq!(client.supports(provider, capability), enabled);
                 let expected = if enabled {
                     Error::InvalidToolDefinition

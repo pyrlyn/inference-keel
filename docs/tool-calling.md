@@ -3,7 +3,7 @@
 With either the `openai` or `anthropic` feature, `Capability::ToolCalls`
 reports an implemented provider adapter, not a guarantee that a specific
 model or account supports tools. All other adapters return
-`Error::Unsupported`. Only OpenAI currently supports `Capability::ToolResults`.
+`Error::Unsupported`. OpenAI and Anthropic both support `Capability::ToolResults`.
 
 ## OpenAI Responses
 
@@ -71,8 +71,7 @@ A closed block followed by a failed, refused, truncated or otherwise
 unsuccessful response never releases any tool calls. A tool-enabled response
 can also finish with normal text and no proposals. Anthropic uses a single
 `tool_use.id`, which is returned in both `item_id` and `call_id`; do not
-invent an OpenAI-style second identifier. Result submission is not yet
-implemented and remains explicitly unsupported. No tool execution or
+invent an OpenAI-style second identifier. Result submission is available through the completed-turn API below. No tool execution or
 provider-hosted tools are enabled.
 
 Official sources:
@@ -85,7 +84,7 @@ Loopback fixtures verify native headers and request JSON, interleaved
 fragmentation, Unicode, text and token counters, duplicate/mismatched IDs
 or indices, malformed arguments, and absent/unsuccessful terminal events.
 
-## Explicit result continuation (OpenAI only)
+## Explicit result continuation
 
 The streaming method above is for proposals only and does not retain replay
 state. For multi-step function calling, use the separate **completed-turn**
@@ -138,7 +137,39 @@ a guarantee about provider retention policy beyond the documented request
 setting. No arbitrary user-configurable endpoint, provider-hosted execution,
 built-in tools, or arbitrary new user turns are implemented here.
 
-Official sources:
+### Anthropic completed turns
+
+The same client methods and `FunctionResult` type work with
+`Provider::Anthropic` and an explicit Anthropic inference key. The API
+uses `POST /v1/messages` and keeps the entire assistant content array in
+its original order, then appends exactly one user message containing every
+`tool_result` block, with the corresponding `tool_use_id` and string
+`content`. Signed thinking and redacted-thinking blocks are retained
+unchanged and privately replayed, never displayed or logged. Missing
+signatures, missing redacted data or unknown content block types fail
+explicitly; malformed tool IDs, arguments or truncated/refused/other
+unsuccessful stop reasons never commit local state. No server tools,
+asynchronous tool calls or provider-specific error/structured result blocks
+are implemented; this API submits completed text results only.
+Unlike OpenAI, Messages has no `store:false` request setting, so it is the
+provider's normal stateless Messages protocol, not a promise about service
+retention. Use the same authorized inference account and model throughout
+the conversation.
+
+Official Anthropic sources:
+- [Handle tool calls and result order](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls)
+- [Parallel tool use](https://platform.claude.com/docs/en/agents-and-tools/tool-use/parallel-tool-use)
+- [Thinking blocks and opaque signatures](https://platform.claude.com/docs/en/build-with-claude/thinking/reference/blocks)
+- [Thinking with tool use](https://platform.claude.com/docs/en/build-with-claude/thinking/reference/tool-use)
+- [Create a Message reference](https://platform.claude.com/docs/en/api/http/messages/create)
+
+The Anthropic completed-turn fixtures verify the actual native request,
+multiple result IDs, signed and redacted content replay, exact large numeric
+input values, failure/retry preservation, usage counters, unsupported
+content and malformed/truncated responses.
+
+### OpenAI official sources
+
 - [Function calling and streaming](https://developers.openai.com/api/docs/guides/function-calling)
 - [Responses streaming event reference](https://developers.openai.com/api/reference/resources/responses/streaming-events)
 - [Create Responses: function tool schema](https://developers.openai.com/api/reference/resources/responses/methods/create)

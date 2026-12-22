@@ -145,3 +145,58 @@ pub fn assert_optional_json_field<T: serde::Serialize>(
     let default = serde_json::to_value(build(None)).unwrap();
     assert!(default.get(field).is_none());
 }
+
+/// Exercise the same transaction contract on every native conversation:
+/// invalid results are rejected before the next HTTP exchange; an explicit
+/// failed response preserves state; a retry commits; stale results fail.
+pub async fn assert_two_call_retry<P: inference_keel_http::conversation::Protocol>(
+    conversation: &mut inference_keel_http::conversation::Conversation<P>,
+    client: &reqwest::Client,
+    endpoint: &str,
+    failure: inference_keel_core::Error,
+    expected_final: inference_keel_core::ToolTurn,
+) {
+    use inference_keel_core::{Error, FunctionResult};
+    let original = conversation.turn().clone();
+    assert_eq!(original.calls.len(), 2);
+    let result = |id: &str, output: &str| FunctionResult {
+        call_id: id.into(),
+        output: output.into(),
+    };
+    let a = result(&original.calls[0].call_id, "A");
+    let b = result(&original.calls[1].call_id, "B");
+    for invalid in [
+        vec![],
+        vec![a.clone()],
+        vec![a.clone(), a.clone()],
+        vec![a.clone(), result("unknown", "B")],
+    ] {
+        assert_eq!(
+            conversation
+                .submit(client, endpoint, "synthetic-key", &invalid)
+                .await,
+            Err(Error::InvalidToolResults)
+        );
+    }
+    let results = [b, a];
+    assert_eq!(
+        conversation
+            .submit(client, endpoint, "synthetic-key", &results)
+            .await,
+        Err(failure)
+    );
+    assert_eq!(conversation.turn(), &original);
+    assert_eq!(
+        conversation
+            .submit(client, endpoint, "synthetic-key", &results)
+            .await
+            .unwrap(),
+        &expected_final
+    );
+    assert_eq!(
+        conversation
+            .submit(client, endpoint, "synthetic-key", &results)
+            .await,
+        Err(Error::InvalidToolResults)
+    );
+}

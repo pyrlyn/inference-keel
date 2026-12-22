@@ -597,6 +597,7 @@ dependencies = [
  "futures-util",
  "inference-keel-core",
  "reqwest",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-util",
@@ -648,6 +649,8 @@ dependencies = [
 name = "inference-keel-test-support"
 version = "0.1.0"
 dependencies = [
+ "inference-keel-core",
+ "inference-keel-http",
  "reqwest",
  "serde",
  "serde_json",
