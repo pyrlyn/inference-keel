@@ -31,7 +31,7 @@ fn empty_args() -> Value {
 
 #[derive(Deserialize)]
 pub(super) struct WireCall {
-    id: Option<String>,
+    pub(super) id: Option<String>,
     name: String,
     #[serde(default = "empty_args")]
     args: Value,
@@ -46,8 +46,12 @@ pub(super) struct Calls {
 
 impl Calls {
     pub fn new(tools: &[FunctionTool]) -> Self {
+        Self::from_names(tools.iter().map(|tool| tool.name.clone()))
+    }
+
+    pub fn from_names(names: impl Iterator<Item = String>) -> Self {
         Self {
-            allowed: tools.iter().map(|tool| tool.name.clone()).collect(),
+            allowed: names.collect(),
             ids: HashSet::new(),
             pending: Vec::new(),
             bytes: 0,
@@ -85,8 +89,12 @@ impl Calls {
         Ok(())
     }
 
-    pub fn finish(self) -> VecDeque<StreamEvent> {
+    pub fn into_calls(self) -> Vec<FunctionCall> {
         self.pending
+    }
+
+    pub fn finish(self) -> VecDeque<StreamEvent> {
+        self.into_calls()
             .into_iter()
             .map(StreamEvent::ToolCall)
             .collect()

@@ -83,6 +83,10 @@ struct Usage {
 /// Base URL includes the API version path, e.g.
 /// `https://generativelanguage.googleapis.com/v1beta`, but not `/models`.
 fn chat_url(endpoint: &str, model: &str) -> Result<Url, Error> {
+    content_url(endpoint, model, true)
+}
+
+fn content_url(endpoint: &str, model: &str, streaming: bool) -> Result<Url, Error> {
     // Model names are unqualified here. Do not let a model string change the API resource.
     if model.is_empty()
         || model == "."
@@ -109,8 +113,17 @@ fn chat_url(endpoint: &str, model: &str) -> Result<Url, Error> {
         .map_err(|_| REQUEST_FAILED)?
         .pop_if_empty()
         .push("models")
-        .push(&format!("{model}:streamGenerateContent"));
-    url.query_pairs_mut().append_pair("alt", "sse");
+        .push(&format!(
+            "{model}:{}",
+            if streaming {
+                "streamGenerateContent"
+            } else {
+                "generateContent"
+            }
+        ));
+    if streaming {
+        url.query_pairs_mut().append_pair("alt", "sse");
+    }
     Ok(url)
 }
 
@@ -335,6 +348,7 @@ fn decode(
     ))
 }
 
+pub mod conversation;
 mod tools;
 
 #[cfg(test)]
