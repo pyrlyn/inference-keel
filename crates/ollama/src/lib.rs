@@ -4,6 +4,7 @@ use inference_keel_core::{Error, EventStream, Provider, StreamEvent, TokenUsage,
 use inference_keel_http::complete_calls::CompleteCalls;
 use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, io, time::Duration};
+pub mod conversation;
 mod tools;
 use tokio_util::{
     codec::{FramedRead, LinesCodec},

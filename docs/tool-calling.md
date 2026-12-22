@@ -3,7 +3,7 @@
 With the `openai`, `anthropic`, `gemini` or `ollama` feature, `Capability::ToolCalls`
 reports an implemented provider adapter, not a guarantee that a specific
 model or account supports tools. All other adapters return
-`Error::Unsupported`. OpenAI, Anthropic and Gemini support `Capability::ToolResults`.
+`Error::Unsupported`. OpenAI, Anthropic, Gemini and local Ollama support `Capability::ToolResults`.
 
 ## OpenAI Responses
 
@@ -138,8 +138,20 @@ is not exposed. Final prompt/evaluation token counts remain optional.
 The shared buffer limits calls to 128, individual argument objects to
 1 MiB and aggregate arguments to 4 MiB; NDJSON lines are also bounded.
 
-Result continuation remains unsupported in Ollama; proposals are not
-replay tokens and the SDK never executes tools. Separate Ollama Cloud
+Completed turns use `start_tool_conversation` with native `/api/chat` and
+`stream: false`. Only a complete assistant response is retained. The SDK
+replays its native content, thinking, and ordered tool-call objects and
+appends `role: "tool"`, `tool_name` and string `content` per result. When
+a provider ID is supplied, it is echoed as native `tool_call_id` (see
+Message and ToolCall in the native source). No synthetic ID is sent.
+Missing IDs get unique local turn/position handles; repeated same-name
+calls are paired by original array order as in the documented parallel
+example. Repeated explicit indexes for a same-name call without IDs are
+ambiguous and rejected. Reused provider IDs, malformed results and
+unsupported native message data are rejected. The shared conversation
+limits context and commits state only on successful completion, allowing
+explicit retry. No tool execution, credential storage or Cloud fallback.
+The streaming proposals are still not replay tokens. Separate Ollama Cloud
 account capabilities are unchanged.
 
 Official sources: [native chat](https://docs.ollama.com/api/chat),

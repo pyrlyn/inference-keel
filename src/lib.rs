@@ -25,6 +25,8 @@ enum ConversationAdapter {
     Anthropic(inference_keel_anthropic::conversation::Conversation),
     #[cfg(feature = "gemini")]
     Gemini(inference_keel_gemini::conversation::Conversation),
+    #[cfg(feature = "ollama")]
+    Ollama(inference_keel_ollama::conversation::Conversation),
 }
 
 impl ToolConversation {
@@ -36,6 +38,8 @@ impl ToolConversation {
             ConversationAdapter::Anthropic(ref conversation) => conversation.turn(),
             #[cfg(feature = "gemini")]
             ConversationAdapter::Gemini(ref conversation) => conversation.turn(),
+            #[cfg(feature = "ollama")]
+            ConversationAdapter::Ollama(ref conversation) => conversation.turn(),
         }
     }
 }
@@ -92,9 +96,7 @@ impl Client {
             return (provider == Provider::OpenAi && cfg!(feature = "openai"))
                 || (provider == Provider::Anthropic && cfg!(feature = "anthropic"))
                 || (provider == Provider::Gemini && cfg!(feature = "gemini"))
-                || (provider == Provider::Ollama
-                    && capability == Capability::ToolCalls
-                    && cfg!(feature = "ollama"));
+                || (provider == Provider::Ollama && cfg!(feature = "ollama"));
         }
         let enabled = (provider == Provider::Ollama && cfg!(feature = "ollama"))
             || (provider == Provider::OpenAi && cfg!(feature = "openai"))
@@ -400,7 +402,12 @@ impl Client {
     ) -> Result<ToolConversation, Error> {
         self.require(provider, Capability::ToolResults)?;
         validate_model(request.model)?;
-        #[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
+        #[cfg(any(
+            feature = "openai",
+            feature = "anthropic",
+            feature = "gemini",
+            feature = "ollama"
+        ))]
         {
             let inner = match provider {
                 #[cfg(feature = "openai")]
@@ -433,6 +440,16 @@ impl Client {
                     )
                     .await?,
                 ),
+                #[cfg(feature = "ollama")]
+                Provider::Ollama => ConversationAdapter::Ollama(
+                    inference_keel_ollama::conversation::Conversation::start(
+                        &self.ollama,
+                        "http://127.0.0.1:11434/api/chat",
+                        "",
+                        request,
+                    )
+                    .await?,
+                ),
                 _ => {
                     return Err(Error::Unsupported {
                         provider,
@@ -442,7 +459,12 @@ impl Client {
             };
             Ok(ToolConversation { inner })
         }
-        #[cfg(not(any(feature = "openai", feature = "anthropic", feature = "gemini")))]
+        #[cfg(not(any(
+            feature = "openai",
+            feature = "anthropic",
+            feature = "gemini",
+            feature = "ollama"
+        )))]
         Err(Error::Unsupported {
             provider,
             capability: Capability::ToolResults,
@@ -490,7 +512,18 @@ impl Client {
                     )
                     .await
             }
-            #[cfg(not(any(feature = "openai", feature = "anthropic", feature = "gemini")))]
+            #[cfg(feature = "ollama")]
+            ConversationAdapter::Ollama(conversation) => {
+                conversation
+                    .submit(&self.ollama, "http://127.0.0.1:11434/api/chat", "", results)
+                    .await
+            }
+            #[cfg(not(any(
+                feature = "openai",
+                feature = "anthropic",
+                feature = "gemini",
+                feature = "ollama"
+            )))]
             _ => unreachable!("there is no enabled tool conversation adapter"),
         }
     }
@@ -753,9 +786,7 @@ mod tests {
                 let enabled = (provider == Provider::OpenAi && cfg!(feature = "openai"))
                     || (provider == Provider::Anthropic && cfg!(feature = "anthropic"))
                     || (provider == Provider::Gemini && cfg!(feature = "gemini"))
-                    || (provider == Provider::Ollama
-                        && capability == Capability::ToolCalls
-                        && cfg!(feature = "ollama"));
+                    || (provider == Provider::Ollama && cfg!(feature = "ollama"));
                 assert_eq!(client.supports(provider, capability), enabled);
                 let expected = if enabled {
                     Error::InvalidToolDefinition

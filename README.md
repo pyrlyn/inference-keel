@@ -17,7 +17,7 @@ cargo run --features ollama --example stream -- ollama YOUR_INSTALLED_MODEL "Hel
 
 | Feature | Protocol or capability | Credentials |
 | --- | --- | --- |
-| `ollama` | Native local chat and function-call proposals | None; loopback only in the facade |
+| `ollama` | Native local chat, function calls and result continuation | None; loopback only in the facade |
 | `openai` | OpenAI Responses, function calls and stateless result continuation | `OPENAI_API_KEY` for text; explicit key for tool requests |
 | `anthropic` | Claude Messages, function calls and stateless result continuation | `ANTHROPIC_API_KEY` for text; explicit key for tools |
 | `gemini` | Gemini Developer API, function calls and native result continuation | `GEMINI_API_KEY` for text; explicit key for tools |

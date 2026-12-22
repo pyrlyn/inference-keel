@@ -32,7 +32,7 @@ pub(super) fn local_endpoint(endpoint: &str) -> Result<reqwest::Url, Error> {
 
 #[derive(Deserialize)]
 pub(super) struct WireCall {
-    id: Option<String>,
+    pub(super) id: Option<String>,
     #[serde(rename = "type")]
     kind: Option<String>,
     function: WireFunction,
@@ -56,14 +56,14 @@ impl WireCall {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use futures_util::StreamExt;
     use inference_keel_core::{FunctionCall, StreamEvent, TokenUsage, ToolRequest};
     use inference_keel_test_support::{Exchange, run};
     const FAILURE: Error = Error::StreamFailed(PROVIDER);
 
-    fn definition() -> FunctionTool {
+    pub(crate) fn definition() -> FunctionTool {
         FunctionTool {
             name: "find".into(),
             description: "Find value".into(),
@@ -97,7 +97,7 @@ mod tests {
         })
         .await
     }
-    fn call(id: Option<&str>, amount: u128) -> Value {
+    pub(crate) fn call(id: Option<&str>, amount: u128) -> Value {
         let mut value = json!({"function":{"index":0,"name":"find","arguments":{"amount":amount}}});
         if let Some(id) = id {
             value["id"] = json!(id);
