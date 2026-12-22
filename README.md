@@ -34,3 +34,4 @@ made when building or testing. The crate is not published.
 - [Provider API sources and capability matrix](docs/providers.md)
 - [Testing and opt-in live checks](docs/testing.md)
 - [Model reasoning effort controls](docs/reasoning.md)
+- [Account usage and cost reporting](docs/account-reporting.md)

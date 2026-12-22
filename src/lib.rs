@@ -2,7 +2,8 @@
 //! Opt-in, native Rust inference adapters behind one provider-neutral client.
 
 pub use inference_keel_core::{
-    Capability, Error, EventStream, ModelInfo, Provider, ReasoningEffort, ReasoningEfforts,
+    AccountCostRow, AccountUsageRow, Capability, CurrencyUnit, Error, EventStream, ModelInfo,
+    Provider, ReasoningEffort, ReasoningEfforts, ReportPage, ReportRange, ReportedAmount,
     StreamEvent, TextStream, TokenUsage,
 };
 
@@ -32,6 +33,13 @@ impl Client {
 
     /// Reports features implemented in this build, not live model, quota or credential status.
     pub fn supports(&self, provider: Provider, capability: Capability) -> bool {
+        if matches!(
+            capability,
+            Capability::AccountUsage | Capability::AccountCost
+        ) {
+            return (provider == Provider::OpenAi && cfg!(feature = "account-openai"))
+                || (provider == Provider::Anthropic && cfg!(feature = "account-anthropic"));
+        }
         let enabled = (provider == Provider::Ollama && cfg!(feature = "ollama"))
             || (provider == Provider::OpenAi && cfg!(feature = "openai"))
             || (provider == Provider::Anthropic && cfg!(feature = "anthropic"))
@@ -54,6 +62,84 @@ impl Client {
                 provider,
                 capability,
             })
+        }
+    }
+
+    /// Fetch a daily organization usage page with an explicit reporting credential.
+    /// Never reads or falls back to inference credentials.
+    pub async fn account_usage(
+        &self,
+        provider: Provider,
+        #[allow(unused_variables)] admin_key: &str,
+        #[allow(unused_variables)] range: ReportRange,
+        #[allow(unused_variables)] cursor: Option<&str>,
+    ) -> Result<ReportPage<AccountUsageRow>, Error> {
+        self.require(provider, Capability::AccountUsage)?;
+        match provider {
+            #[cfg(feature = "account-openai")]
+            Provider::OpenAi => {
+                inference_keel_openai::account::usage(
+                    &self.cloud,
+                    "https://api.openai.com/v1/organization/usage/completions",
+                    admin_key,
+                    range,
+                    cursor,
+                )
+                .await
+            }
+            #[cfg(feature = "account-anthropic")]
+            Provider::Anthropic => {
+                inference_keel_anthropic::account::usage(
+                    &self.cloud,
+                    "https://api.anthropic.com/v1/organizations/analytics/usage",
+                    admin_key,
+                    range,
+                    cursor,
+                )
+                .await
+            }
+            _ => Err(Error::Unsupported {
+                provider,
+                capability: Capability::AccountUsage,
+            }),
+        }
+    }
+    /// Fetch a daily organization cost page, independent of token usage.
+    pub async fn account_cost(
+        &self,
+        provider: Provider,
+        #[allow(unused_variables)] admin_key: &str,
+        #[allow(unused_variables)] range: ReportRange,
+        #[allow(unused_variables)] cursor: Option<&str>,
+    ) -> Result<ReportPage<AccountCostRow>, Error> {
+        self.require(provider, Capability::AccountCost)?;
+        match provider {
+            #[cfg(feature = "account-openai")]
+            Provider::OpenAi => {
+                inference_keel_openai::account::costs(
+                    &self.cloud,
+                    "https://api.openai.com/v1/organization/costs",
+                    admin_key,
+                    range,
+                    cursor,
+                )
+                .await
+            }
+            #[cfg(feature = "account-anthropic")]
+            Provider::Anthropic => {
+                inference_keel_anthropic::account::costs(
+                    &self.cloud,
+                    "https://api.anthropic.com/v1/organizations/analytics/cost",
+                    admin_key,
+                    range,
+                    cursor,
+                )
+                .await
+            }
+            _ => Err(Error::Unsupported {
+                provider,
+                capability: Capability::AccountCost,
+            }),
         }
     }
 
@@ -274,10 +360,13 @@ mod tests {
                 client.supports(provider, Capability::ReasoningEffortDiscovery),
                 enabled
             );
+            let reports = (provider == Provider::OpenAi && cfg!(feature = "account-openai"))
+                || (provider == Provider::Anthropic && cfg!(feature = "account-anthropic"));
+            assert_eq!(client.supports(provider, Capability::AccountUsage), reports);
+            assert_eq!(client.supports(provider, Capability::AccountCost), reports);
             for capability in [
                 Capability::ToolCalls,
                 Capability::StructuredOutput,
-                Capability::AccountUsage,
                 Capability::OAuthSignIn,
             ] {
                 assert!(!client.supports(provider, capability));
@@ -286,6 +375,48 @@ mod tests {
                     Err(Error::Unsupported {
                         provider,
                         capability
+                    })
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn account_reports_require_explicit_credential_and_enabled_adapter() {
+        let client = Client::new().unwrap();
+        let range = ReportRange::new(1788220800, 1788393600).unwrap();
+        for provider in [
+            Provider::Ollama,
+            Provider::Gemini,
+            Provider::OpenAi,
+            Provider::Anthropic,
+        ] {
+            if client.supports(provider, Capability::AccountUsage) {
+                assert_eq!(
+                    client.account_usage(provider, "", range, None).await,
+                    Err(Error::MissingAdminCredential(provider))
+                );
+                assert_eq!(
+                    client.account_cost(provider, "", range, None).await,
+                    Err(Error::MissingAdminCredential(provider))
+                );
+            } else {
+                assert_eq!(
+                    client
+                        .account_usage(provider, "synthetic", range, None)
+                        .await,
+                    Err(Error::Unsupported {
+                        provider,
+                        capability: Capability::AccountUsage
+                    })
+                );
+                assert_eq!(
+                    client
+                        .account_cost(provider, "synthetic", range, None)
+                        .await,
+                    Err(Error::Unsupported {
+                        provider,
+                        capability: Capability::AccountCost
                     })
                 );
             }

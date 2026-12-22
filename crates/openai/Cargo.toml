@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+account = ["serde_json/arbitrary_precision"]
+
 [dependencies]
 futures-util.workspace = true
 inference-keel-core = { path = "../core" }

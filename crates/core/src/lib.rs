@@ -25,6 +25,7 @@ pub enum Capability {
     StructuredOutput,
     ResponseUsage,
     AccountUsage,
+    AccountCost,
     OAuthSignIn,
 }
 
@@ -37,6 +38,9 @@ pub enum Error {
         provider: Provider,
         capability: Capability,
     },
+    InvalidReportRange,
+    InvalidReportCursor,
+    MissingAdminCredential(Provider),
     InvalidModel,
     EmptyPrompt,
     RequestFailed(Provider),
@@ -52,6 +56,11 @@ impl fmt::Display for Error {
                 capability,
             } => {
                 write!(f, "{capability:?} is not implemented for {provider:?}")
+            }
+            Self::InvalidReportRange => f.write_str("report must cover 1–31 complete UTC days"),
+            Self::InvalidReportCursor => f.write_str("invalid report page cursor"),
+            Self::MissingAdminCredential(p) => {
+                write!(f, "supply a separate reporting credential for {p:?}")
             }
             Self::InvalidModel => f.write_str("supply an unqualified model name, without spaces"),
             Self::EmptyPrompt => f.write_str("the prompt is empty"),
@@ -106,3 +115,6 @@ pub type EventStream = Pin<Box<dyn Stream<Item = Result<StreamEvent, Error>> + S
 
 /// A stream of text deltas, not cumulative text.
 pub type TextStream = Pin<Box<dyn Stream<Item = Result<String, Error>> + Send>>;
+
+mod account;
+pub use account::*;
