@@ -2,7 +2,9 @@
 //! Gemini Developer API GenerateContent adapter. See
 //! https://ai.google.dev/api/generate-content and https://ai.google.dev/gemini-api/docs/api-key.
 use futures_util::{Stream, StreamExt, stream};
-use inference_keel_core::{Error, EventStream, Provider, ReasoningEffort, StreamEvent, TokenUsage};
+use inference_keel_core::{
+    Error, EventStream, Provider, ReasoningEffort, StreamEvent, TokenUsage, ToolRequest,
+};
 use reqwest::{Client, Url, header::HeaderValue};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -15,6 +17,8 @@ const STREAM_FAILED: Error = Error::StreamFailed(PROVIDER);
 struct Request<'a> {
     #[serde(skip_serializing_if = "Option::is_none", rename = "generationConfig")]
     generation_config: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<[serde_json::Value; 1]>,
     contents: [Input<'a>; 1],
 }
 
@@ -61,7 +65,9 @@ struct Content {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Part {
+    function_call: Option<tools::WireCall>,
     text: Option<String>,
     #[serde(default)]
     thought: bool,
@@ -152,6 +158,7 @@ fn effort_wire(effort: &ReasoningEffort) -> Result<serde_json::Value, Error> {
 fn request<'a>(prompt: &'a str, wire: Option<serde_json::Value>) -> Request<'a> {
     Request {
         generation_config: wire,
+        tools: None,
         contents: [Input {
             role: "user",
             parts: [InputPart { text: prompt }],
@@ -167,6 +174,40 @@ async fn stream_chat_inner(
     prompt: &str,
     wire: Option<serde_json::Value>,
 ) -> Result<EventStream, Error> {
+    send(
+        http,
+        endpoint,
+        api_key,
+        model,
+        request(prompt, wire),
+        State::default(),
+    )
+    .await
+}
+
+pub async fn stream_with_tools(
+    http: &Client,
+    endpoint: &str,
+    api_key: &str,
+    input: ToolRequest<'_>,
+) -> Result<EventStream, Error> {
+    let mut body = request(input.prompt, None);
+    body.tools = Some([tools::definitions(input.tools)?]);
+    let state = State {
+        calls: Some(tools::Calls::new(input.tools)),
+        ..State::default()
+    };
+    send(http, endpoint, api_key, input.model, body, state).await
+}
+
+async fn send(
+    http: &Client,
+    endpoint: &str,
+    api_key: &str,
+    model: &str,
+    body: Request<'_>,
+    state: State,
+) -> Result<EventStream, Error> {
     let url = chat_url(endpoint, model)?;
     let mut key = HeaderValue::from_str(api_key).map_err(|_| REQUEST_FAILED)?;
     if key.is_empty() {
@@ -177,18 +218,22 @@ async fn stream_chat_inner(
         .post(url)
         .header("x-goog-api-key", key)
         .header("accept", "text/event-stream")
-        .json(&request(prompt, wire))
+        .json(&body)
         .send()
         .await
         .map_err(|_| REQUEST_FAILED)?;
     if !response.status().is_success() {
         return Err(REQUEST_FAILED);
     }
-    Ok(decode(inference_keel_http::events(response, PROVIDER)))
+    Ok(decode(
+        inference_keel_http::events(response, PROVIDER),
+        state,
+    ))
 }
 
 #[derive(Default)]
 struct State {
+    calls: Option<tools::Calls>,
     stopped: bool,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
@@ -222,6 +267,12 @@ impl State {
                 .into_iter()
                 .flat_map(|content| content.parts)
             {
+                if let Some(call) = part.function_call {
+                    if self.stopped || part.text.is_some() || part.thought {
+                        return Err(STREAM_FAILED);
+                    }
+                    self.calls.as_mut().ok_or(STREAM_FAILED)?.push(call)?;
+                }
                 if let Some(text) = part.text.filter(|s| !s.is_empty() && !part.thought) {
                     if self.stopped {
                         return Err(STREAM_FAILED);
@@ -240,38 +291,43 @@ impl State {
         Ok(events)
     }
 
-    fn finish(&self) -> Result<Option<StreamEvent>, Error> {
+    fn finish(&mut self) -> Result<VecDeque<StreamEvent>, Error> {
         if !self.stopped {
             return Err(STREAM_FAILED);
         }
-        Ok(
-            (self.input_tokens.is_some() || self.output_tokens.is_some()).then_some(
-                StreamEvent::Usage(TokenUsage {
-                    input_tokens: self.input_tokens,
-                    output_tokens: self.output_tokens,
-                }),
-            ),
-        )
+        let mut events = match self.calls.take() {
+            Some(calls) => calls.finish(),
+            None => VecDeque::new(),
+        };
+        if self.input_tokens.is_some() || self.output_tokens.is_some() {
+            events.push_back(StreamEvent::Usage(TokenUsage {
+                input_tokens: self.input_tokens,
+                output_tokens: self.output_tokens,
+            }));
+        }
+        Ok(events)
     }
 }
 
-fn decode(source: impl Stream<Item = Result<String, Error>> + Send + 'static) -> EventStream {
+fn decode(
+    source: impl Stream<Item = Result<String, Error>> + Send + 'static,
+    state: State,
+) -> EventStream {
     Box::pin(stream::try_unfold(
-        (Box::pin(source), State::default(), VecDeque::new(), false),
-        |(mut source, mut state, mut pending, finished)| async move {
-            if finished {
-                return Ok(None);
-            }
+        (Box::pin(source), state, VecDeque::new(), false),
+        |(mut source, mut state, mut pending, mut finished)| async move {
             loop {
                 if let Some(event) = pending.pop_front() {
-                    return Ok(Some((event, (source, state, pending, false))));
+                    return Ok(Some((event, (source, state, pending, finished))));
+                }
+                if finished {
+                    return Ok(None);
                 }
                 match source.next().await.transpose()? {
                     Some(payload) => pending = state.frame(&payload)?,
                     None => {
-                        return Ok(state
-                            .finish()?
-                            .map(|event| (event, (source, state, pending, true))));
+                        pending = state.finish()?;
+                        finished = true;
                     }
                 }
             }
@@ -279,14 +335,19 @@ fn decode(source: impl Stream<Item = Result<String, Error>> + Send + 'static) ->
     ))
 }
 
+mod tools;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     async fn fixture(payloads: &'static [&'static str]) -> Vec<Result<StreamEvent, Error>> {
-        decode(stream::iter(payloads.iter().map(|s| Ok((*s).into()))))
-            .collect()
-            .await
+        decode(
+            stream::iter(payloads.iter().map(|s| Ok((*s).into()))),
+            State::default(),
+        )
+        .collect()
+        .await
     }
 
     #[test]
@@ -326,6 +387,17 @@ mod tests {
                     output_tokens: Some(2)
                 })),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn trailing_empty_candidate_keeps_text_and_usage() {
+        assert_eq!(
+            fixture(&[
+                r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}]}"#,
+                r#"{"candidates":[{"content":{"parts":[]}}],"usageMetadata":{"candidatesTokenCount":2}}"#,
+            ]).await,
+            [Ok(StreamEvent::TextDelta("hi".into())), Ok(StreamEvent::Usage(TokenUsage {input_tokens:None,output_tokens:Some(2)}))]
         );
     }
 

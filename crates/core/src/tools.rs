@@ -21,9 +21,9 @@ pub struct ToolRequest<'a> {
 /// The application must separately authorize and validate arguments before execution.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FunctionCall {
-    /// Provider call identifier used for result correlation (not the output item ID).
+    /// Provider call identifier for result correlation, or a documented local-only handle.
     pub call_id: String,
-    /// The provider item identifier. Anthropic uses the same ID as call_id.
+    /// The provider item identifier, or the same handle for protocols without a separate ID.
     pub item_id: String,
     pub name: String,
     /// Complete JSON object text, not independently schema-validated.
