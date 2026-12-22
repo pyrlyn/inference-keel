@@ -76,6 +76,31 @@ pub fn named_effort_json(
     }
 }
 
+/// Bounded JSON body for account reports. Never exposes provider error bodies.
+pub async fn report_bytes(
+    request: reqwest::RequestBuilder,
+    provider: Provider,
+) -> Result<Vec<u8>, Error> {
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+    let failure = Error::RequestFailed(provider);
+    let mut response = request.send().await.map_err(|_| failure)?;
+    if !response.status().is_success()
+        || response
+            .content_length()
+            .is_some_and(|n| n > MAX_BYTES as u64)
+    {
+        return Err(failure);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| failure)? {
+        if chunk.len() > MAX_BYTES - bytes.len() {
+            return Err(failure);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -26,7 +26,9 @@ repository = "https://github.com/pyrlyn/inference-keel"
 
 [features]
 default = []
-full = ["ollama", "openai", "anthropic", "gemini"]
+full = ["ollama", "openai", "anthropic", "gemini", "account-openai", "account-anthropic"]
+account-openai = ["openai", "inference-keel-openai/account"]
+account-anthropic = ["anthropic", "inference-keel-anthropic/account"]
 ollama = ["dep:inference-keel-ollama", "dep:reqwest"]
 openai = ["dep:inference-keel-openai", "dep:reqwest"]
 anthropic = ["dep:inference-keel-anthropic", "dep:reqwest"]

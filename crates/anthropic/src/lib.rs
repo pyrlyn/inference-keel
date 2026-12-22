@@ -271,6 +271,9 @@ fn decode(events: impl Stream<Item = Result<String, Error>> + Send + 'static) ->
     ))
 }
 
+#[cfg(feature = "account")]
+pub mod account;
+
 #[cfg(test)]
 mod tests {
     use super::*;
