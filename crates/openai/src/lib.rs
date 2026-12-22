@@ -5,6 +5,7 @@ use inference_keel_core::{
 };
 use serde::{Deserialize, Serialize};
 
+pub mod conversation;
 mod tools;
 
 const PROVIDER: Provider = Provider::OpenAi;

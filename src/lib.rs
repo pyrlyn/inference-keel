@@ -4,12 +4,31 @@
 pub use inference_keel_core::{
     AccountCostRow, AccountUsageRow, Capability, CloudCreditBalance, CloudPeriod, CloudUsageBucket,
     CloudUsageGranularity, CloudUsageMetrics, CloudUsageRange, CloudUsageReport, CloudUsageScope,
-    CurrencyUnit, Error, EventStream, FunctionCall, FunctionTool, IncludedCloudBalance,
-    LegacyLimit, ModelInfo, Provider, ReasoningEffort, ReasoningEfforts, ReportPage, ReportRange,
-    ReportedAmount, StreamEvent, TextStream, TokenUsage, ToolRequest,
+    CurrencyUnit, Error, EventStream, FunctionCall, FunctionResult, FunctionTool,
+    IncludedCloudBalance, LegacyLimit, ModelInfo, Provider, ReasoningEffort, ReasoningEfforts,
+    ReportPage, ReportRange, ReportedAmount, StreamEvent, TextStream, TokenUsage, ToolRequest,
+    ToolTurn,
 };
 
 use futures_util::StreamExt;
+
+/// Opaque, completed-turn conversation. Raw output items and credentials are
+/// never exposed or persisted. Only enabled adapters can construct one.
+pub struct ToolConversation {
+    #[cfg(feature = "openai")]
+    inner: inference_keel_openai::conversation::Conversation,
+    #[cfg(not(feature = "openai"))]
+    _unavailable: std::convert::Infallible,
+}
+
+impl ToolConversation {
+    pub fn turn(&self) -> &ToolTurn {
+        #[cfg(feature = "openai")]
+        return self.inner.turn();
+        #[cfg(not(feature = "openai"))]
+        match self._unavailable {}
+    }
+}
 
 pub struct Client {
     #[cfg(any(
@@ -59,7 +78,7 @@ impl Client {
             return (provider == Provider::OpenAi && cfg!(feature = "account-openai"))
                 || (provider == Provider::Anthropic && cfg!(feature = "account-anthropic"));
         }
-        if capability == Capability::ToolCalls {
+        if matches!(capability, Capability::ToolCalls | Capability::ToolResults) {
             return provider == Provider::OpenAi && cfg!(feature = "openai");
         }
         let enabled = (provider == Provider::Ollama && cfg!(feature = "ollama"))
@@ -325,6 +344,56 @@ impl Client {
         })
     }
 
+    /// Starts a stateless, non-streaming function-call conversation.
+    pub async fn start_tool_conversation(
+        &self,
+        provider: Provider,
+        #[allow(unused_variables)] api_key: &str,
+        request: ToolRequest<'_>,
+    ) -> Result<ToolConversation, Error> {
+        self.require(provider, Capability::ToolResults)?;
+        validate_model(request.model)?;
+        #[cfg(feature = "openai")]
+        return Ok(ToolConversation {
+            inner: inference_keel_openai::conversation::Conversation::start(
+                &self.cloud,
+                "https://api.openai.com/v1/responses",
+                api_key,
+                request,
+            )
+            .await?,
+        });
+        #[cfg(not(feature = "openai"))]
+        Err(Error::Unsupported {
+            provider,
+            capability: Capability::ToolResults,
+        })
+    }
+
+    /// Submits explicitly authorized results; never runs a function.
+    pub async fn submit_tool_results<'a>(
+        &self,
+        #[allow(unused_variables)] conversation: &'a mut ToolConversation,
+        #[allow(unused_variables)] api_key: &str,
+        #[allow(unused_variables)] results: &[FunctionResult],
+    ) -> Result<&'a ToolTurn, Error> {
+        #[cfg(feature = "openai")]
+        return conversation
+            .inner
+            .submit(
+                &self.cloud,
+                "https://api.openai.com/v1/responses",
+                api_key,
+                results,
+            )
+            .await;
+        #[cfg(not(feature = "openai"))]
+        Err(Error::Unsupported {
+            provider: Provider::OpenAi,
+            capability: Capability::ToolResults,
+        })
+    }
+
     /// Streams data only to the chosen provider, never falling back to another service.
     pub async fn stream(
         &self,
@@ -562,8 +631,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tool_calls_require_explicit_enabled_provider_and_valid_definitions() {
+    async fn tool_capabilities_require_explicit_enabled_provider_and_valid_definitions() {
         let client = Client::new().unwrap();
+        let request = ToolRequest {
+            model: "fixture",
+            prompt: "fixture",
+            tools: &[],
+        };
         for provider in [
             Provider::OpenAi,
             Provider::Anthropic,
@@ -571,18 +645,27 @@ mod tests {
             Provider::Ollama,
             Provider::OllamaCloud,
         ] {
-            let expected = if client.supports(provider, Capability::ToolCalls) {
-                Error::InvalidToolDefinition
-            } else {
-                Error::Unsupported {
-                    provider,
-                    capability: Capability::ToolCalls,
-                }
-            };
-            assert!(
-                matches!(client.stream_with_tools(provider, "", ToolRequest {model:"fixture",prompt:"fixture",tools:&[]}).await,
-                Err(error) if error == expected)
-            );
+            let enabled = provider == Provider::OpenAi && cfg!(feature = "openai");
+            for capability in [Capability::ToolCalls, Capability::ToolResults] {
+                assert_eq!(client.supports(provider, capability), enabled);
+                let expected = if enabled {
+                    Error::InvalidToolDefinition
+                } else {
+                    Error::Unsupported {
+                        provider,
+                        capability,
+                    }
+                };
+                let actual = if capability == Capability::ToolCalls {
+                    client.stream_with_tools(provider, "", request).await.err()
+                } else {
+                    client
+                        .start_tool_conversation(provider, "", request)
+                        .await
+                        .err()
+                };
+                assert_eq!(actual, Some(expected));
+            }
         }
     }
 
