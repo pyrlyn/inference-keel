@@ -43,6 +43,7 @@ impl Client {
                     | Capability::ResponseUsage
                     | Capability::ModelDiscovery
                     | Capability::ReasoningEffortDiscovery
+                    | Capability::ReasoningEffort
             )
     }
 
@@ -163,6 +164,50 @@ impl Client {
         model: &str,
         prompt: &str,
     ) -> Result<EventStream, Error> {
+        self.stream_inner(provider, model, prompt, None).await
+    }
+
+    /// Streams with an explicit model-native reasoning effort.
+    pub async fn stream_with_effort(
+        &self,
+        provider: Provider,
+        model: &str,
+        prompt: &str,
+        effort: &ReasoningEffort,
+    ) -> Result<EventStream, Error> {
+        self.require(provider, Capability::ReasoningEffort)?;
+        validate_model(model)?;
+        if prompt.trim().is_empty() {
+            return Err(Error::EmptyPrompt);
+        }
+        // Static profiles can reject unsupported effort without a credential
+        // or a network call. Dynamic adapters validate their fresh metadata.
+        match provider {
+            #[cfg(feature = "openai")]
+            Provider::OpenAi => inference_keel_core::validate_reasoning_effort(
+                provider,
+                inference_keel_openai::reasoning_efforts(model).as_ref(),
+                effort,
+            )?,
+            #[cfg(feature = "gemini")]
+            Provider::Gemini => inference_keel_core::validate_reasoning_effort(
+                provider,
+                inference_keel_gemini::reasoning_efforts(model).as_ref(),
+                effort,
+            )?,
+            _ => {}
+        }
+        self.stream_inner(provider, model, prompt, Some(effort))
+            .await
+    }
+
+    async fn stream_inner(
+        &self,
+        provider: Provider,
+        model: &str,
+        prompt: &str,
+        #[allow(unused_variables)] effort: Option<&ReasoningEffort>,
+    ) -> Result<EventStream, Error> {
         self.require(provider, Capability::TextStreaming)?;
         validate_model(model)?;
         if prompt.trim().is_empty() {
@@ -171,46 +216,95 @@ impl Client {
         match provider {
             #[cfg(feature = "ollama")]
             Provider::Ollama => {
-                inference_keel_ollama::stream_chat(
-                    &self.ollama,
-                    "http://127.0.0.1:11434/api/chat",
-                    model,
-                    prompt,
-                )
-                .await
+                if let Some(selected) = effort {
+                    inference_keel_ollama::stream_chat_with_effort(
+                        &self.ollama,
+                        "http://127.0.0.1:11434/api/chat",
+                        model,
+                        prompt,
+                        selected,
+                        "http://127.0.0.1:11434/api/show",
+                    )
+                    .await
+                } else {
+                    inference_keel_ollama::stream_chat(
+                        &self.ollama,
+                        "http://127.0.0.1:11434/api/chat",
+                        model,
+                        prompt,
+                    )
+                    .await
+                }
             }
             #[cfg(feature = "openai")]
             Provider::OpenAi => {
-                inference_keel_openai::stream_chat(
-                    &self.cloud,
-                    "https://api.openai.com/v1/responses",
-                    &credential(provider, "OPENAI_API_KEY")?,
-                    model,
-                    prompt,
-                )
-                .await
+                if let Some(selected) = effort {
+                    inference_keel_openai::stream_chat_with_effort(
+                        &self.cloud,
+                        "https://api.openai.com/v1/responses",
+                        &credential(provider, "OPENAI_API_KEY")?,
+                        model,
+                        prompt,
+                        selected,
+                    )
+                    .await
+                } else {
+                    inference_keel_openai::stream_chat(
+                        &self.cloud,
+                        "https://api.openai.com/v1/responses",
+                        &credential(provider, "OPENAI_API_KEY")?,
+                        model,
+                        prompt,
+                    )
+                    .await
+                }
             }
             #[cfg(feature = "anthropic")]
             Provider::Anthropic => {
-                inference_keel_anthropic::stream_chat(
-                    &self.cloud,
-                    "https://api.anthropic.com/v1/messages",
-                    &credential(provider, "ANTHROPIC_API_KEY")?,
-                    model,
-                    prompt,
-                )
-                .await
+                if let Some(selected) = effort {
+                    inference_keel_anthropic::stream_chat_with_effort(
+                        &self.cloud,
+                        "https://api.anthropic.com/v1/messages",
+                        &credential(provider, "ANTHROPIC_API_KEY")?,
+                        model,
+                        prompt,
+                        selected,
+                        "https://api.anthropic.com/v1/models",
+                    )
+                    .await
+                } else {
+                    inference_keel_anthropic::stream_chat(
+                        &self.cloud,
+                        "https://api.anthropic.com/v1/messages",
+                        &credential(provider, "ANTHROPIC_API_KEY")?,
+                        model,
+                        prompt,
+                    )
+                    .await
+                }
             }
             #[cfg(feature = "gemini")]
             Provider::Gemini => {
-                inference_keel_gemini::stream_chat(
-                    &self.cloud,
-                    "https://generativelanguage.googleapis.com/v1beta",
-                    &credential(provider, "GEMINI_API_KEY")?,
-                    model,
-                    prompt,
-                )
-                .await
+                if let Some(selected) = effort {
+                    inference_keel_gemini::stream_chat_with_effort(
+                        &self.cloud,
+                        "https://generativelanguage.googleapis.com/v1beta",
+                        &credential(provider, "GEMINI_API_KEY")?,
+                        model,
+                        prompt,
+                        selected,
+                    )
+                    .await
+                } else {
+                    inference_keel_gemini::stream_chat(
+                        &self.cloud,
+                        "https://generativelanguage.googleapis.com/v1beta",
+                        &credential(provider, "GEMINI_API_KEY")?,
+                        model,
+                        prompt,
+                    )
+                    .await
+                }
             }
             #[allow(unreachable_patterns)]
             _ => Err(Error::Unsupported {
@@ -274,6 +368,10 @@ mod tests {
                 client.supports(provider, Capability::ReasoningEffortDiscovery),
                 enabled
             );
+            assert_eq!(
+                client.supports(provider, Capability::ReasoningEffort),
+                enabled
+            );
             for capability in [
                 Capability::ToolCalls,
                 Capability::StructuredOutput,
@@ -306,6 +404,43 @@ mod tests {
                     capability: Capability::TextStreaming
                 })
             ));
+        }
+    }
+}
+
+#[cfg(all(test, feature = "openai", feature = "gemini"))]
+mod effort_tests {
+    use super::*;
+    #[tokio::test]
+    async fn exact_model_effort_rejected_before_credentials_or_network() {
+        let client = Client::new().unwrap();
+        let cases = [
+            (
+                Provider::OpenAi,
+                "gpt-6.3-astra-unknown",
+                ReasoningEffort::Named("high".into()),
+                Error::Unsupported {
+                    provider: Provider::OpenAi,
+                    capability: Capability::ReasoningEffort,
+                },
+            ),
+            (
+                Provider::OpenAi,
+                "gpt-5.4",
+                ReasoningEffort::Named("max".into()),
+                Error::InvalidReasoningEffort(Provider::OpenAi),
+            ),
+            (
+                Provider::Gemini,
+                "gemini-3-pro-preview",
+                ReasoningEffort::Named("medium".into()),
+                Error::InvalidReasoningEffort(Provider::Gemini),
+            ),
+        ];
+        for (provider, model, effort, expected) in cases {
+            assert!(
+                matches!(client.stream_with_effort(provider, model, "fixture", &effort).await, Err(e) if e == expected)
+            );
         }
     }
 }

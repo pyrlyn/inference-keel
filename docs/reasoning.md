@@ -19,4 +19,20 @@ the same exact model revision through multiple adapters, intersect verified
 controls before offering a portable choice. Never silently downgrade or ignore
 a requested setting.
 
-Discovery is implemented. Passing effort in requests is not yet implemented.
+Use `Client::stream_with_effort(provider, model, prompt, &effort)` to set
+one of the exact values. The old `stream` and `stream_text` methods omit
+the setting, preserving the provider default. Unknown or explicitly unsupported
+profiles return `Error::Unsupported` with `Capability::ReasoningEffort`; a
+known profile with an invalid value returns `Error::InvalidReasoningEffort`.
+Anthropic and Ollama query fresh model metadata before inference.
+
+| Adapter | Native request field |
+| --- | --- |
+| OpenAI | [Responses reasoning.effort](https://developers.openai.com/api/reference/resources/responses/methods/create) |
+| Anthropic | [Messages output_config.effort](https://platform.claude.com/docs/en/build-with-claude/effort), using the documented 2026-10-21 version for explicit effort requests |
+| Gemini | [generationConfig.thinkingConfig.thinkingLevel](https://ai.google.dev/api/generate-content#ThinkingConfig), uppercase wire enum |
+| Ollama | [Chat think](https://docs.ollama.com/api/chat), exact string or boolean |
+
+Anthropic effort controls the whole response, independent of the thinking
+mode; no adaptive-thinking mode is implicitly enabled. No token budget is
+inferred or changed by this setting.

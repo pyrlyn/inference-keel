@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
 use futures_util::{Stream, StreamExt, stream};
-use inference_keel_core::{Error, EventStream, Provider, StreamEvent, TokenUsage};
+use inference_keel_core::{Error, EventStream, Provider, ReasoningEffort, StreamEvent, TokenUsage};
 use serde::{Deserialize, Serialize};
 
 const PROVIDER: Provider = Provider::OpenAi;
 
 #[derive(Serialize)]
 struct Request<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<serde_json::Value>,
     model: &'a str,
     input: &'a str,
     stream: bool,
@@ -40,6 +42,56 @@ pub async fn stream_chat(
     model: &str,
     prompt: &str,
 ) -> Result<EventStream, Error> {
+    stream_chat_inner(http, endpoint, api_key, model, prompt, None).await
+}
+
+pub async fn stream_chat_with_effort(
+    http: &reqwest::Client,
+    endpoint: &str,
+    api_key: &str,
+    model: &str,
+    prompt: &str,
+    effort: &ReasoningEffort,
+) -> Result<EventStream, Error> {
+    let profile = reasoning_efforts(model);
+    inference_keel_core::validate_reasoning_effort(PROVIDER, profile.as_ref(), effort)?;
+    stream_chat_inner(
+        http,
+        endpoint,
+        api_key,
+        model,
+        prompt,
+        Some(effort_wire(effort)?),
+    )
+    .await
+}
+
+fn effort_wire(effort: &ReasoningEffort) -> Result<serde_json::Value, Error> {
+    let wire = match effort {
+        ReasoningEffort::Named(value) => serde_json::json!({"effort": value}),
+        _ => return Err(Error::InvalidReasoningEffort(PROVIDER)),
+    };
+    Ok(wire)
+}
+
+fn request<'a>(model: &'a str, prompt: &'a str, wire: Option<serde_json::Value>) -> Request<'a> {
+    Request {
+        reasoning: wire,
+        model,
+        input: prompt,
+        stream: true,
+        store: false,
+    }
+}
+
+async fn stream_chat_inner(
+    http: &reqwest::Client,
+    endpoint: &str,
+    api_key: &str,
+    model: &str,
+    prompt: &str,
+    wire: Option<serde_json::Value>,
+) -> Result<EventStream, Error> {
     if api_key.trim().is_empty() {
         return Err(Error::RequestFailed(PROVIDER));
     }
@@ -47,12 +99,7 @@ pub async fn stream_chat(
         .post(endpoint)
         .bearer_auth(api_key)
         .header(reqwest::header::ACCEPT, "text/event-stream")
-        .json(&Request {
-            model,
-            input: prompt,
-            stream: true,
-            store: false,
-        })
+        .json(&request(model, prompt, wire))
         .send()
         .await
         .map_err(|_| Error::RequestFailed(PROVIDER))?;
@@ -198,6 +245,7 @@ mod tests {
     fn native_responses_request_enables_stream_but_not_response_storage() {
         assert_eq!(
             serde_json::to_value(Request {
+                reasoning: None,
                 model: "test-model",
                 input: "synthetic prompt",
                 stream: true,
@@ -214,3 +262,27 @@ pub use models::list_models;
 
 mod effort;
 pub use effort::reasoning_efforts;
+
+#[cfg(test)]
+mod effort_wire_tests {
+    use super::*;
+    #[test]
+    fn selected_effort_uses_native_wire_shape() {
+        let actual = effort_wire(&ReasoningEffort::Named("high".into())).unwrap();
+        let body =
+            serde_json::to_value(request("fixture", "prompt", Some(actual.clone()))).unwrap();
+        assert_eq!(body["reasoning"], actual);
+        assert!(
+            serde_json::to_value(request("fixture", "prompt", None))
+                .unwrap()
+                .get("reasoning")
+                .is_none()
+        );
+
+        assert_eq!(actual, serde_json::json!({"effort": "high"}));
+        assert_eq!(
+            effort_wire(&ReasoningEffort::Toggle(false)),
+            Err(Error::InvalidReasoningEffort(PROVIDER))
+        );
+    }
+}

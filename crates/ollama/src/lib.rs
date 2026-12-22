@@ -13,6 +13,8 @@ const MAX_LINE_BYTES: usize = 1024 * 1024;
 
 #[derive(Serialize)]
 struct Request<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    think: Option<serde_json::Value>,
     model: &'a str,
     stream: bool,
     messages: [Message<'a>; 1],
@@ -54,16 +56,53 @@ pub async fn stream_chat(
     model: &str,
     prompt: &str,
 ) -> Result<EventStream, Error> {
+    stream_chat_inner(http, endpoint, model, prompt, None).await
+}
+
+pub async fn stream_chat_with_effort(
+    http: &reqwest::Client,
+    endpoint: &str,
+    model: &str,
+    prompt: &str,
+    effort: &ReasoningEffort,
+    metadata_endpoint: &str,
+) -> Result<EventStream, Error> {
+    let profile = reasoning_efforts(http, metadata_endpoint, model).await?;
+    inference_keel_core::validate_reasoning_effort(PROVIDER, profile.as_ref(), effort)?;
+    stream_chat_inner(http, endpoint, model, prompt, Some(effort_wire(effort)?)).await
+}
+
+fn effort_wire(effort: &ReasoningEffort) -> Result<serde_json::Value, Error> {
+    let wire = match effort {
+        ReasoningEffort::Named(value) => serde_json::json!(value),
+        ReasoningEffort::Toggle(value) => serde_json::json!(value),
+        _ => return Err(Error::InvalidReasoningEffort(PROVIDER)),
+    };
+    Ok(wire)
+}
+
+fn request<'a>(model: &'a str, prompt: &'a str, wire: Option<serde_json::Value>) -> Request<'a> {
+    Request {
+        think: wire,
+        model,
+        stream: true,
+        messages: [Message {
+            role: "user",
+            content: prompt,
+        }],
+    }
+}
+
+async fn stream_chat_inner(
+    http: &reqwest::Client,
+    endpoint: &str,
+    model: &str,
+    prompt: &str,
+    wire: Option<serde_json::Value>,
+) -> Result<EventStream, Error> {
     let response = http
         .post(endpoint)
-        .json(&Request {
-            model,
-            stream: true,
-            messages: [Message {
-                role: "user",
-                content: prompt,
-            }],
-        })
+        .json(&request(model, prompt, wire))
         .send()
         .await
         .map_err(|_| Error::RequestFailed(PROVIDER))?;
@@ -385,5 +424,29 @@ mod model_tests {
         let bad =
             serde_json::from_str(r#"{"thinking":{"values":[true],"default":false}}"#).unwrap();
         assert_eq!(profile(bad), Err(Error::RequestFailed(PROVIDER)));
+    }
+}
+
+#[cfg(test)]
+mod effort_wire_tests {
+    use super::*;
+    #[test]
+    fn selected_effort_uses_native_wire_shape() {
+        let actual = effort_wire(&ReasoningEffort::Named("high".into())).unwrap();
+        let body =
+            serde_json::to_value(request("fixture", "prompt", Some(actual.clone()))).unwrap();
+        assert_eq!(body["think"], actual);
+        assert!(
+            serde_json::to_value(request("fixture", "prompt", None))
+                .unwrap()
+                .get("think")
+                .is_none()
+        );
+
+        assert_eq!(actual, serde_json::json!("high"));
+        assert_eq!(
+            effort_wire(&ReasoningEffort::Toggle(false)).unwrap(),
+            serde_json::json!(false)
+        );
     }
 }

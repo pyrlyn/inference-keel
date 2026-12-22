@@ -3,16 +3,20 @@ use futures_util::{Stream, StreamExt, stream};
 use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
 
-use inference_keel_core::{Error, EventStream, Provider, StreamEvent, TokenUsage};
+use inference_keel_core::{Error, EventStream, Provider, ReasoningEffort, StreamEvent, TokenUsage};
 
 const PROVIDER: Provider = Provider::Anthropic;
 const API_VERSION: &str = "2023-06-01";
+// The effort guide documents output_config against this API version.
+const EFFORT_API_VERSION: &str = "2026-10-21";
 // The Messages API requires a limit. This initial text-only interface does not
 // yet expose a caller-supplied max_tokens setting.
 const MAX_OUTPUT_TOKENS: u32 = 1024;
 
 #[derive(Serialize)]
 struct Request<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_config: Option<serde_json::Value>,
     model: &'a str,
     messages: [Message<'a>; 1],
     max_tokens: u32,
@@ -32,6 +36,60 @@ pub async fn stream_chat(
     model: &str,
     prompt: &str,
 ) -> Result<EventStream, Error> {
+    stream_chat_inner(http, endpoint, api_key, model, prompt, None).await
+}
+
+pub async fn stream_chat_with_effort(
+    http: &reqwest::Client,
+    endpoint: &str,
+    api_key: &str,
+    model: &str,
+    prompt: &str,
+    effort: &ReasoningEffort,
+    metadata_endpoint: &str,
+) -> Result<EventStream, Error> {
+    let profile = model_efforts(http, metadata_endpoint, api_key, model).await?;
+    inference_keel_core::validate_reasoning_effort(PROVIDER, profile.as_ref(), effort)?;
+    stream_chat_inner(
+        http,
+        endpoint,
+        api_key,
+        model,
+        prompt,
+        Some(effort_wire(effort)?),
+    )
+    .await
+}
+
+fn effort_wire(effort: &ReasoningEffort) -> Result<serde_json::Value, Error> {
+    let wire = match effort {
+        ReasoningEffort::Named(value) => serde_json::json!({"effort": value}),
+        _ => return Err(Error::InvalidReasoningEffort(PROVIDER)),
+    };
+    Ok(wire)
+}
+
+fn request<'a>(model: &'a str, prompt: &'a str, wire: Option<serde_json::Value>) -> Request<'a> {
+    Request {
+        output_config: wire,
+        model,
+        messages: [Message {
+            role: "user",
+            content: prompt,
+        }],
+        max_tokens: MAX_OUTPUT_TOKENS,
+        stream: true,
+    }
+}
+
+async fn stream_chat_inner(
+    http: &reqwest::Client,
+    endpoint: &str,
+    api_key: &str,
+    model: &str,
+    prompt: &str,
+    wire: Option<serde_json::Value>,
+) -> Result<EventStream, Error> {
     let mut api_key = HeaderValue::from_str(api_key)
         .ok()
         .filter(|key| !key.as_bytes().iter().all(u8::is_ascii_whitespace))
@@ -40,17 +98,16 @@ pub async fn stream_chat(
     let response = http
         .post(endpoint)
         .header("x-api-key", api_key)
-        .header("anthropic-version", API_VERSION)
+        .header(
+            "anthropic-version",
+            if wire.is_some() {
+                EFFORT_API_VERSION
+            } else {
+                API_VERSION
+            },
+        )
         .header("accept", "text/event-stream")
-        .json(&Request {
-            model,
-            messages: [Message {
-                role: "user",
-                content: prompt,
-            }],
-            max_tokens: MAX_OUTPUT_TOKENS,
-            stream: true,
-        })
+        .json(&request(model, prompt, wire))
         .send()
         .await
         .map_err(|_| Error::RequestFailed(PROVIDER))?;
@@ -367,3 +424,27 @@ pub use models::list_models;
 
 mod effort;
 pub use effort::model_efforts;
+
+#[cfg(test)]
+mod effort_wire_tests {
+    use super::*;
+    #[test]
+    fn selected_effort_uses_native_wire_shape() {
+        let actual = effort_wire(&ReasoningEffort::Named("high".into())).unwrap();
+        let body =
+            serde_json::to_value(request("fixture", "prompt", Some(actual.clone()))).unwrap();
+        assert_eq!(body["output_config"], actual);
+        assert!(
+            serde_json::to_value(request("fixture", "prompt", None))
+                .unwrap()
+                .get("output_config")
+                .is_none()
+        );
+
+        assert_eq!(actual, serde_json::json!({"effort": "high"}));
+        assert_eq!(
+            effort_wire(&ReasoningEffort::Toggle(false)),
+            Err(Error::InvalidReasoningEffort(PROVIDER))
+        );
+    }
+}
