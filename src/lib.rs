@@ -78,7 +78,11 @@ impl Client {
             return (provider == Provider::OpenAi && cfg!(feature = "account-openai"))
                 || (provider == Provider::Anthropic && cfg!(feature = "account-anthropic"));
         }
-        if matches!(capability, Capability::ToolCalls | Capability::ToolResults) {
+        if capability == Capability::ToolCalls {
+            return (provider == Provider::OpenAi && cfg!(feature = "openai"))
+                || (provider == Provider::Anthropic && cfg!(feature = "anthropic"));
+        }
+        if capability == Capability::ToolResults {
             return provider == Provider::OpenAi && cfg!(feature = "openai");
         }
         let enabled = (provider == Provider::Ollama && cfg!(feature = "ollama"))
@@ -329,19 +333,32 @@ impl Client {
         if request.prompt.trim().is_empty() {
             return Err(Error::EmptyPrompt);
         }
-        #[cfg(feature = "openai")]
-        return inference_keel_openai::stream_with_tools(
-            &self.cloud,
-            "https://api.openai.com/v1/responses",
-            api_key,
-            request,
-        )
-        .await;
-        #[cfg(not(feature = "openai"))]
-        Err(Error::Unsupported {
-            provider,
-            capability: Capability::ToolCalls,
-        })
+        match provider {
+            #[cfg(feature = "openai")]
+            Provider::OpenAi => {
+                inference_keel_openai::stream_with_tools(
+                    &self.cloud,
+                    "https://api.openai.com/v1/responses",
+                    api_key,
+                    request,
+                )
+                .await
+            }
+            #[cfg(feature = "anthropic")]
+            Provider::Anthropic => {
+                inference_keel_anthropic::stream_with_tools(
+                    &self.cloud,
+                    "https://api.anthropic.com/v1/messages",
+                    api_key,
+                    request,
+                )
+                .await
+            }
+            _ => Err(Error::Unsupported {
+                provider,
+                capability: Capability::ToolCalls,
+            }),
+        }
     }
 
     /// Starts a stateless, non-streaming function-call conversation.
@@ -615,7 +632,7 @@ mod tests {
             assert_eq!(client.supports(provider, Capability::AccountCost), reports);
             assert_eq!(
                 client.supports(provider, Capability::ToolCalls),
-                provider == Provider::OpenAi && enabled
+                matches!(provider, Provider::OpenAi | Provider::Anthropic) && enabled
             );
             for capability in [Capability::StructuredOutput, Capability::OAuthSignIn] {
                 assert!(!client.supports(provider, capability));
@@ -645,8 +662,11 @@ mod tests {
             Provider::Ollama,
             Provider::OllamaCloud,
         ] {
-            let enabled = provider == Provider::OpenAi && cfg!(feature = "openai");
             for capability in [Capability::ToolCalls, Capability::ToolResults] {
+                let enabled = (provider == Provider::OpenAi && cfg!(feature = "openai"))
+                    || (provider == Provider::Anthropic
+                        && cfg!(feature = "anthropic")
+                        && capability == Capability::ToolCalls);
                 assert_eq!(client.supports(provider, capability), enabled);
                 let expected = if enabled {
                     Error::InvalidToolDefinition

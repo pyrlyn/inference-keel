@@ -62,6 +62,42 @@ fn parse(
     })
 }
 
+/// Common function definition validation. Providers map the validated schema
+/// onto their own native request fields.
+pub const MAX_FUNCTION_CALLS: usize = 128;
+pub const MAX_FUNCTION_ARGUMENT_BYTES: usize = 1024 * 1024;
+
+pub fn function_schemas(
+    tools: &[inference_keel_core::FunctionTool],
+) -> Result<Vec<serde_json::Value>, Error> {
+    let invalid = Error::InvalidToolDefinition;
+    if tools.is_empty() || tools.len() > MAX_FUNCTION_CALLS {
+        return Err(invalid);
+    }
+    let mut names = std::collections::HashSet::new();
+    tools
+        .iter()
+        .map(|tool| {
+            if tool.name.is_empty()
+                || tool.name.len() > 64
+                || !tool
+                    .name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                || !names.insert(&tool.name)
+            {
+                return Err(invalid);
+            }
+            let schema: serde_json::Value =
+                serde_json::from_str(&tool.parameters_json).map_err(|_| invalid)?;
+            if schema.get("type").and_then(serde_json::Value::as_str) != Some("object") {
+                return Err(invalid);
+            }
+            Ok(schema)
+        })
+        .collect()
+}
+
 /// Native OpenAI and Anthropic request wrappers both use { "effort": name }.
 /// Model-level support is validated by the caller before constructing the wire object.
 pub fn named_effort_json(

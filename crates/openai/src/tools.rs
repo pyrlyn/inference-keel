@@ -4,40 +4,19 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 
-pub(super) const MAX_CALLS: usize = 128;
-const MAX_ARGUMENT_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_CALLS: usize = inference_keel_http::MAX_FUNCTION_CALLS;
+const MAX_ARGUMENT_BYTES: usize = inference_keel_http::MAX_FUNCTION_ARGUMENT_BYTES;
 const FAILURE: Error = Error::StreamFailed(PROVIDER);
 
 pub(super) fn definitions(tools: &[FunctionTool]) -> Result<Vec<Value>, Error> {
-    let invalid = Error::InvalidToolDefinition;
-    if tools.is_empty() || tools.len() > MAX_CALLS {
-        return Err(invalid);
-    }
-    let mut names = HashSet::new();
-    tools
+    Ok(tools
         .iter()
-        .map(|tool| {
-            if tool.name.is_empty()
-                || tool.name.len() > 64
-                || !tool
-                    .name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-                || !names.insert(&tool.name)
-            {
-                return Err(invalid);
-            }
-            let parameters: Value =
-                serde_json::from_str(&tool.parameters_json).map_err(|_| invalid)?;
-            if parameters.get("type").and_then(Value::as_str) != Some("object") {
-                return Err(invalid);
-            }
-            Ok(
-                json!({"type":"function", "name":tool.name, "description":tool.description,
-            "parameters":parameters, "strict":tool.strict}),
-            )
+        .zip(inference_keel_http::function_schemas(tools)?)
+        .map(|(tool, parameters)| {
+            json!({"type":"function", "name":tool.name, "description":tool.description,
+            "parameters":parameters, "strict":tool.strict})
         })
-        .collect()
+        .collect())
 }
 
 #[derive(Deserialize)]

@@ -23,6 +23,7 @@ pub struct ToolRequest<'a> {
 pub struct FunctionCall {
     /// Provider call identifier used for result correlation (not the output item ID).
     pub call_id: String,
+    /// The provider item identifier. Anthropic uses the same ID as call_id.
     pub item_id: String,
     pub name: String,
     /// Complete JSON object text, not independently schema-validated.

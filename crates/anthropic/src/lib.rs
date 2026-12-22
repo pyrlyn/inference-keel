@@ -3,7 +3,11 @@ use futures_util::{Stream, StreamExt, stream};
 use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
 
-use inference_keel_core::{Error, EventStream, Provider, ReasoningEffort, StreamEvent, TokenUsage};
+use inference_keel_core::{
+    Error, EventStream, Provider, ReasoningEffort, StreamEvent, TokenUsage, ToolRequest,
+};
+
+mod tools;
 
 const PROVIDER: Provider = Provider::Anthropic;
 const API_VERSION: &str = "2023-06-01";
@@ -17,6 +21,8 @@ const MAX_OUTPUT_TOKENS: u32 = 1024;
 struct Request<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     output_config: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Vec<serde_json::Value>>,
     model: &'a str,
     messages: [Message<'a>; 1],
     max_tokens: u32,
@@ -64,6 +70,7 @@ pub async fn stream_chat_with_effort(
 fn request<'a>(model: &'a str, prompt: &'a str, wire: Option<serde_json::Value>) -> Request<'a> {
     Request {
         output_config: wire,
+        tools: None,
         model,
         messages: [Message {
             role: "user",
@@ -82,6 +89,52 @@ async fn stream_chat_inner(
     prompt: &str,
     wire: Option<serde_json::Value>,
 ) -> Result<EventStream, Error> {
+    let version = if wire.is_some() {
+        EFFORT_API_VERSION
+    } else {
+        API_VERSION
+    };
+    send(
+        http,
+        endpoint,
+        api_key,
+        request(model, prompt, wire),
+        version,
+        None,
+    )
+    .await
+}
+
+pub async fn stream_with_tools(
+    http: &reqwest::Client,
+    endpoint: &str,
+    api_key: &str,
+    input: ToolRequest<'_>,
+) -> Result<EventStream, Error> {
+    if input.prompt.trim().is_empty() {
+        return Err(Error::EmptyPrompt);
+    }
+    let mut req = request(input.model, input.prompt, None);
+    req.tools = Some(tools::definitions(input.tools)?);
+    send(
+        http,
+        endpoint,
+        api_key,
+        req,
+        EFFORT_API_VERSION,
+        Some(tools::Blocks::new(input.tools)),
+    )
+    .await
+}
+
+async fn send(
+    http: &reqwest::Client,
+    endpoint: &str,
+    api_key: &str,
+    request: Request<'_>,
+    version: &str,
+    blocks: Option<tools::Blocks>,
+) -> Result<EventStream, Error> {
     let mut api_key = HeaderValue::from_str(api_key)
         .ok()
         .filter(|key| !key.as_bytes().iter().all(u8::is_ascii_whitespace))
@@ -90,23 +143,19 @@ async fn stream_chat_inner(
     let response = http
         .post(endpoint)
         .header("x-api-key", api_key)
-        .header(
-            "anthropic-version",
-            if wire.is_some() {
-                EFFORT_API_VERSION
-            } else {
-                API_VERSION
-            },
-        )
+        .header("anthropic-version", version)
         .header("accept", "text/event-stream")
-        .json(&request(model, prompt, wire))
+        .json(&request)
         .send()
         .await
         .map_err(|_| Error::RequestFailed(PROVIDER))?;
     if !response.status().is_success() {
         return Err(Error::RequestFailed(PROVIDER));
     }
-    Ok(decode(inference_keel_http::events(response, PROVIDER)))
+    Ok(decode_inner(
+        inference_keel_http::events(response, PROVIDER),
+        blocks,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -116,10 +165,15 @@ enum WireEvent {
         message: StartedMessage,
     },
     ContentBlockStart {
+        index: Option<u64>,
         content_block: Block,
     },
     ContentBlockDelta {
+        index: Option<u64>,
         delta: Delta,
+    },
+    ContentBlockStop {
+        index: Option<u64>,
     },
     MessageDelta {
         delta: MessageDelta,
@@ -142,6 +196,11 @@ enum Block {
     Text {
         text: String,
     },
+    ToolUse {
+        id: String,
+        name: String,
+        input: serde_json::Value,
+    },
     #[serde(other)]
     Other,
 }
@@ -149,9 +208,10 @@ enum Block {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Delta {
-    TextDelta {
-        text: String,
-    },
+    #[serde(rename = "text_delta")]
+    Text { text: String },
+    #[serde(rename = "input_json_delta")]
+    InputJson { partial_json: String },
     #[serde(other)]
     Other,
 }
@@ -208,63 +268,128 @@ struct Cursor {
     ended: bool,
     stop_reason: Option<String>,
     usage: Usage,
+    blocks: Option<tools::Blocks>,
+    pending: std::collections::VecDeque<StreamEvent>,
 }
 
+#[cfg(test)]
 fn decode(events: impl Stream<Item = Result<String, Error>> + Send + 'static) -> EventStream {
+    decode_inner(events, None)
+}
+
+fn decode_inner(
+    events: impl Stream<Item = Result<String, Error>> + Send + 'static,
+    blocks: Option<tools::Blocks>,
+) -> EventStream {
     Box::pin(stream::try_unfold(
-        (Box::pin(events), Cursor::default()),
+        (
+            Box::pin(events),
+            Cursor {
+                blocks,
+                ..Cursor::default()
+            },
+        ),
         |(mut events, mut cursor)| async move {
-            if cursor.ended {
-                return Ok(None);
-            }
             loop {
-                let payload = events.next().await.ok_or(Error::StreamFailed(PROVIDER))??;
-                let event: WireEvent =
-                    serde_json::from_str(&payload).map_err(|_| Error::StreamFailed(PROVIDER))?;
+                if let Some(output) = cursor.pending.pop_front() {
+                    return Ok(Some((output, (events, cursor))));
+                }
+                if cursor.ended {
+                    return Ok(None);
+                }
+                let failure = Error::StreamFailed(PROVIDER);
+                let payload = events.next().await.ok_or(failure)??;
+                let event: WireEvent = serde_json::from_str(&payload).map_err(|_| failure)?;
                 let output = match event {
-                    WireEvent::Error => return Err(Error::StreamFailed(PROVIDER)),
+                    WireEvent::Error => return Err(failure),
                     WireEvent::MessageStart { message } if !cursor.started => {
                         cursor.started = true;
                         cursor.usage.update(message.usage.unwrap_or_default());
                         None
                     }
-                    WireEvent::MessageStart { .. } => return Err(Error::StreamFailed(PROVIDER)),
+                    WireEvent::MessageStart { .. } => return Err(failure),
                     WireEvent::Other => None,
-                    _ if !cursor.started => return Err(Error::StreamFailed(PROVIDER)),
+                    _ if !cursor.started => return Err(failure),
                     WireEvent::ContentBlockStart {
-                        content_block: Block::Text { text },
+                        index,
+                        content_block,
+                    } => {
+                        if let Some(blocks) = &mut cursor.blocks {
+                            if cursor.stop_reason.is_some() {
+                                return Err(failure);
+                            }
+                            blocks.start(index, &content_block)?;
+                        } else if matches!(&content_block, Block::ToolUse { .. }) {
+                            return Err(failure);
+                        }
+                        match content_block {
+                            Block::Text { text } if !text.is_empty() => {
+                                Some(StreamEvent::TextDelta(text))
+                            }
+                            _ => None,
+                        }
                     }
-                    | WireEvent::ContentBlockDelta {
-                        delta: Delta::TextDelta { text },
-                    } => (!text.is_empty()).then_some(StreamEvent::TextDelta(text)),
-                    WireEvent::ContentBlockStart { .. } | WireEvent::ContentBlockDelta { .. } => {
+                    WireEvent::ContentBlockDelta { index, delta } => {
+                        if let Some(blocks) = &mut cursor.blocks {
+                            if cursor.stop_reason.is_some() {
+                                return Err(failure);
+                            }
+                            blocks.delta(index, &delta)?;
+                        } else if matches!(&delta, Delta::InputJson { .. }) {
+                            return Err(failure);
+                        }
+                        match delta {
+                            Delta::Text { text } if !text.is_empty() => {
+                                Some(StreamEvent::TextDelta(text))
+                            }
+                            _ => None,
+                        }
+                    }
+                    WireEvent::ContentBlockStop { index } => {
+                        if let Some(blocks) = &mut cursor.blocks {
+                            if cursor.stop_reason.is_some() {
+                                return Err(failure);
+                            }
+                            blocks.stop(index)?;
+                        }
                         None
                     }
                     WireEvent::MessageDelta { delta, usage } => {
                         if let Some(stop_reason) = delta.stop_reason {
+                            if cursor.blocks.is_some()
+                                && cursor
+                                    .stop_reason
+                                    .as_ref()
+                                    .is_some_and(|s| s != &stop_reason)
+                            {
+                                return Err(failure);
+                            }
                             cursor.stop_reason = Some(stop_reason);
                         }
                         cursor.usage.update(usage.unwrap_or_default());
                         None
                     }
                     WireEvent::MessageStop => {
-                        // Do not pretend truncation, refusal, tool handoff, or an
-                        // unknown future reason completed this text-only request.
-                        if !matches!(
+                        if let Some(blocks) = cursor.blocks.take() {
+                            let calls = blocks.finish(cursor.stop_reason.as_deref())?;
+                            cursor
+                                .pending
+                                .extend(calls.into_iter().map(StreamEvent::ToolCall));
+                        } else if !matches!(
                             cursor.stop_reason.as_deref(),
                             Some("end_turn" | "stop_sequence")
                         ) {
-                            return Err(Error::StreamFailed(PROVIDER));
+                            return Err(failure);
                         }
                         cursor.ended = true;
-                        match cursor.usage.normalized()? {
-                            Some(usage) => Some(StreamEvent::Usage(usage)),
-                            None => return Ok(None),
+                        if let Some(usage) = cursor.usage.normalized()? {
+                            cursor.pending.push_back(StreamEvent::Usage(usage));
                         }
+                        None
                     }
                 };
                 if let Some(output) = output {
-                    return Ok(Some((output, (events, cursor))));
+                    cursor.pending.push_back(output);
                 }
             }
         },

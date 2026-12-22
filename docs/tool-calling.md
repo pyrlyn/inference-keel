@@ -1,8 +1,11 @@
-# Function-call proposals (OpenAI Responses)
+# Function-call proposals and continuation
 
-With the `openai` feature, `supports(Provider::OpenAi, Capability::ToolCalls)`
-reports an implemented adapter, not a guarantee that a specific model or
-account supports tools. Other providers return `Error::Unsupported`.
+With either the `openai` or `anthropic` feature, `Capability::ToolCalls`
+reports an implemented provider adapter, not a guarantee that a specific
+model or account supports tools. All other adapters return
+`Error::Unsupported`. Only OpenAI currently supports `Capability::ToolResults`.
+
+## OpenAI Responses
 
 ```rust,no_run
 use inference_keel::{Client, FunctionTool, Provider, StreamEvent, ToolRequest};
@@ -51,7 +54,38 @@ emitted in output order before final usage. Text deltas remain incremental.
 The adapter bounds each call's argument length to 1 MiB and at most 128
 calls. Arguments must be a JSON object; values are not otherwise interpreted.
 
-## Explicit result continuation
+## Anthropic Messages
+
+Use the same `FunctionTool`, `ToolRequest`, and `stream_with_tools` API
+with `Provider::Anthropic` and an explicit Anthropic API key. Claude receives
+native `tools` definitions containing `name`, `description`, `input_schema`
+and `strict` via `POST /v1/messages`, using API version `2026-10-21`.
+Text-only and explicit effort requests retain their existing API versions
+and shapes.
+
+The SDK accumulates `input_json_delta.partial_json` by content-block index,
+verifies that each tool was declared and that each call ID is unique, and
+checks the final object when its block closes. A proposal is emitted only
+after all blocks close and `message_stop` arrives with stop reason `tool_use`.
+A closed block followed by a failed, refused, truncated or otherwise
+unsuccessful response never releases any tool calls. A tool-enabled response
+can also finish with normal text and no proposals. Anthropic uses a single
+`tool_use.id`, which is returned in both `item_id` and `call_id`; do not
+invent an OpenAI-style second identifier. Result submission is not yet
+implemented and remains explicitly unsupported. No tool execution or
+provider-hosted tools are enabled.
+
+Official sources:
+- [Messages streaming and input JSON deltas](https://platform.claude.com/docs/en/build-with-claude/streaming)
+- [Define client tools](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools)
+- [Strict tool use and safe terminal conditions](https://platform.claude.com/docs/en/agents-and-tools/tool-use/strict-tool-use)
+- [Handle tool calls](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls)
+
+Loopback fixtures verify native headers and request JSON, interleaved
+fragmentation, Unicode, text and token counters, duplicate/mismatched IDs
+or indices, malformed arguments, and absent/unsuccessful terminal events.
+
+## Explicit result continuation (OpenAI only)
 
 The streaming method above is for proposals only and does not retain replay
 state. For multi-step function calling, use the separate **completed-turn**
