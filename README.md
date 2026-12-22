@@ -15,13 +15,16 @@ cargo run --features ollama --example discover -- ollama YOUR_INSTALLED_MODEL
 cargo run --features ollama --example stream -- ollama YOUR_INSTALLED_MODEL "Hello"
 ```
 
-| Feature | Inference protocol | Credentials |
+| Feature | Protocol or capability | Credentials |
 | --- | --- | --- |
 | `ollama` | Native local chat | None; loopback only in the facade |
 | `openai` | OpenAI Responses | `OPENAI_API_KEY` |
 | `anthropic` | Claude Messages | `ANTHROPIC_API_KEY` |
 | `gemini` | Gemini Developer API | `GEMINI_API_KEY` |
-| `full` | All four above | Only the chosen adapter's credentials |
+| `account-openai` | OpenAI organization usage/cost | Explicit admin key |
+| `account-anthropic` | Claude organization usage/cost | Explicit reporting key |
+| `ollama-cloud` | Ollama Cloud usage and credit balance (read-only) | Explicit cloud API key |
+| `full` | All adapters and account features above | Only the chosen adapter's credentials |
 
 `list_models(provider)` lists the models exposed to your account or local installation; it does not invent missing capabilities. `reasoning_efforts(provider, model)` uses native metadata where available and verified per-model documentation otherwise. Use `stream_with_effort(provider, model, prompt, &effort)` to apply an advertised value; unknown or unsupported values fail explicitly.
 
@@ -35,3 +38,4 @@ made when building or testing. The crate is not published.
 - [Testing and opt-in live checks](docs/testing.md)
 - [Model reasoning effort controls](docs/reasoning.md)
 - [Account usage and cost reporting](docs/account-reporting.md)
+- [Ollama Cloud account usage and balances](docs/ollama-cloud.md)

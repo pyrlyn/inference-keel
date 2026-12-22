@@ -2,11 +2,14 @@
 
 - `inference-keel-core`: provider IDs, capabilities, normalized events and errors;
   no HTTP implementation.
-- `inference-keel-http`: shared bounded SSE framing. No model routing,
+- `inference-keel-http`: shared bounded SSE framing, report body reading and common effort wire encoding. No model routing,
   credentials or inference policy.
 - `inference-keel-openai`, `inference-keel-anthropic`, `inference-keel-gemini`
   and `inference-keel-ollama`: independent Rust adapters. Ollama's native NDJSON
   transport does not depend on the shared SSE parser.
+- `inference-keel-ollama-cloud`: explicit opt-in hosted account-only adapter,
+  separate from local Ollama; no inference or credit purchasing.
+- `inference-keel-test-support`: shared loopback fixtures, a dev-dependency only.
 - `inference-keel`: facade that enables adapters via Cargo features, explicitly
   dispatches and exposes the same streaming API for each. Direct adapter
   consumers own endpoint validation and must configure their HTTP client to
@@ -29,7 +32,8 @@ counts do not represent financial costs.
   Rust abstraction. The application's entitlements, user consent, key storage
   and action confirmation stay in Vylnar. No integration is shipped yet.
 
-The facade currently reads cloud keys from the caller's environment. Embedders
+The facade currently reads inference keys from the caller's environment;
+account-reporting credentials are explicit arguments. Embedders
 should inject credentials via application-owned secure storage once the facade
 exposes a dedicated configuration interface. Do not place credentials in code,
 fixtures, logs, errors or URLs.

@@ -12,6 +12,7 @@ pub enum Provider {
     Anthropic,
     Gemini,
     Ollama,
+    OllamaCloud,
 }
 
 /// Optional SDK capabilities, independent of the provider's brand or protocol.
@@ -27,6 +28,8 @@ pub enum Capability {
     ResponseUsage,
     AccountUsage,
     AccountCost,
+    RelativeAccountUsage,
+    CreditBalance,
     OAuthSignIn,
 }
 
@@ -43,6 +46,7 @@ pub enum Error {
     InvalidReportRange,
     InvalidReportCursor,
     MissingAdminCredential(Provider),
+    MissingCloudCredential(Provider),
     InvalidModel,
     EmptyPrompt,
     RequestFailed(Provider),
@@ -66,6 +70,9 @@ impl fmt::Display for Error {
             Self::InvalidReportCursor => f.write_str("invalid report page cursor"),
             Self::MissingAdminCredential(p) => {
                 write!(f, "supply a separate reporting credential for {p:?}")
+            }
+            Self::MissingCloudCredential(p) => {
+                write!(f, "supply an explicit cloud credential for {p:?}")
             }
             Self::InvalidModel => f.write_str("supply an unqualified model name, without spaces"),
             Self::EmptyPrompt => f.write_str("the prompt is empty"),
@@ -120,6 +127,9 @@ pub type EventStream = Pin<Box<dyn Stream<Item = Result<StreamEvent, Error>> + S
 
 /// A stream of text deltas, not cumulative text.
 pub type TextStream = Pin<Box<dyn Stream<Item = Result<String, Error>> + Send>>;
+
+mod cloud_account;
+pub use cloud_account::*;
 
 mod account;
 pub use account::*;
