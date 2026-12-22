@@ -1,27 +1,25 @@
 //! Stateless, caller-driven function result continuation. No provider state or
 //! credential is persisted; opaque replay data is private and never formatted.
 use super::{PROVIDER, RawUsage, tools};
-use inference_keel_core::{
-    Capability, Error, FunctionCall, FunctionResult, TokenUsage, ToolRequest, ToolTurn,
-};
+use inference_keel_core::{Capability, Error, FunctionResult, TokenUsage, ToolTurn};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
 #[cfg(test)]
-use inference_keel_http::conversation::LIMIT;
-use inference_keel_http::conversation::{State, bounded_json, validate_input};
+use inference_keel_http::conversation::{LIMIT, ordered_results};
+use inference_keel_http::conversation::{Protocol, bounded_json};
 const FAILED: Error = Error::RequestFailed(PROVIDER);
 const UNSUPPORTED: Error = Error::Unsupported {
     provider: PROVIDER,
     capability: Capability::ToolResults,
 };
 
-/// Local, in-memory conversation. No Debug, serde, raw-history accessor or
-/// credential field: opaque reasoning data is only replayed to the provider.
-pub struct Conversation {
-    state: State,
-}
+/// A private local conversation using the native ResponsesProtocol wire format.
+pub type Conversation = inference_keel_http::conversation::Conversation<ResponsesProtocol>;
+
+/// Native provider protocol; not an application-level tool execution API.
+pub struct ResponsesProtocol;
 
 #[derive(Serialize)]
 struct Request<'a> {
@@ -53,88 +51,42 @@ struct Response {
     usage: Option<RawUsage>,
 }
 
-impl Conversation {
-    /// Start a completed-turn (non-streaming) conversation.
-    pub async fn start(
+impl Protocol for ResponsesProtocol {
+    fn definitions(tools: &[inference_keel_core::FunctionTool]) -> Result<Vec<Value>, Error> {
+        tools::definitions(tools)
+    }
+
+    fn append_results(history: &mut Vec<Value>, results: &[&FunctionResult]) {
+        history.extend(results.iter().map(|result| json!({"type":"function_call_output","call_id":result.call_id,"output":result.output})));
+    }
+
+    const PROVIDER: inference_keel_core::Provider = PROVIDER;
+
+    fn body(model: &str, tools: &[Value], history: &[Value]) -> Result<Vec<u8>, Error> {
+        bounded_json(&Request::new(model, tools, history))
+    }
+
+    fn authenticated_request(
         http: &reqwest::Client,
         endpoint: &str,
         api_key: &str,
-        input: ToolRequest<'_>,
-    ) -> Result<Self, Error> {
-        validate_input(input)?;
-        let tools = tools::definitions(input.tools)?;
-        let history = vec![json!({"role":"user", "content":input.prompt})];
-        let (history, turn) =
-            request(http, endpoint, api_key, input.model, &tools, history).await?;
-        Ok(Self {
-            state: State::new(input.model, tools, history, turn),
-        })
+    ) -> Result<reqwest::RequestBuilder, Error> {
+        if api_key.trim().is_empty() {
+            return Err(FAILED);
+        }
+        Ok(http.post(endpoint).bearer_auth(api_key))
     }
 
-    /// Read the last successful turn, with no reasoning payloads.
-    pub fn turn(&self) -> &ToolTurn {
-        &self.state.turn
+    fn apply_response(
+        bytes: &[u8],
+        tools: &[Value],
+        history: &mut Vec<Value>,
+    ) -> Result<ToolTurn, Error> {
+        let response: Response = serde_json::from_slice(bytes).map_err(|_| FAILED)?;
+        let turn = validate_response(&response, tools, history)?;
+        history.extend(response.output);
+        Ok(turn)
     }
-
-    /// Submit exactly one result for each pending call. Commit local state
-    /// only after a successful complete response, allowing caller-led retries.
-    pub async fn submit(
-        &mut self,
-        http: &reqwest::Client,
-        endpoint: &str,
-        api_key: &str,
-        results: &[FunctionResult],
-    ) -> Result<&ToolTurn, Error> {
-        let ordered = ordered_results(&self.state.turn.calls, results)?;
-        let mut history = self.state.history.clone();
-        history.extend(ordered);
-        let (history, turn) = request(
-            http,
-            endpoint,
-            api_key,
-            &self.state.model,
-            &self.state.tools,
-            history,
-        )
-        .await?;
-        Ok(self.state.commit(history, turn))
-    }
-}
-
-fn ordered_results(
-    calls: &[FunctionCall],
-    results: &[FunctionResult],
-) -> Result<Vec<Value>, Error> {
-    Ok(inference_keel_http::conversation::ordered_results(calls,results)?.into_iter()
-        .map(|result| json!({"type":"function_call_output","call_id":result.call_id,"output":result.output})).collect())
-}
-
-async fn request(
-    http: &reqwest::Client,
-    endpoint: &str,
-    api_key: &str,
-    model: &str,
-    tools: &[Value],
-    mut history: Vec<Value>,
-) -> Result<(Vec<Value>, ToolTurn), Error> {
-    if api_key.trim().is_empty() {
-        return Err(FAILED);
-    }
-    let body = bounded_json(&Request::new(model, tools, &history))?;
-    let bytes = inference_keel_http::report_bytes(
-        http.post(endpoint)
-            .bearer_auth(api_key)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body),
-        PROVIDER,
-    )
-    .await?;
-    let response: Response = serde_json::from_slice(&bytes).map_err(|_| FAILED)?;
-    let turn = validate_response(&response, tools, &history)?;
-    history.extend(response.output);
-    // Bound retained context as well as transmitted bytes.
-    bounded_json(&Request::new(model, tools, &history))?;
-    Ok((history, turn))
 }
 
 fn validate_response(
@@ -215,8 +167,8 @@ fn validate_response(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use inference_keel_core::FunctionTool;
-    use inference_keel_test_support::{Exchange, run};
+    use inference_keel_core::{FunctionTool, ToolRequest};
+    use inference_keel_test_support::{Exchange, assert_two_call_retry, run};
 
     fn definition() -> FunctionTool {
         FunctionTool {
@@ -311,46 +263,21 @@ mod tests {
                     .collect::<Vec<_>>(),
                 ["call_a", "call_b"]
             );
-            for invalid in [
-                vec![],
-                vec![result("a", "A")],
-                vec![result("a", "A"), result("a", "B")],
-                vec![result("a", "A"), result("unknown", "B")],
-            ] {
-                assert_eq!(
-                    conversation
-                        .submit(&client, &endpoint, "synthetic-key", &invalid)
-                        .await,
-                    Err(Error::InvalidToolResults)
-                );
-            }
-            let valid = [result("b", "B"), result("a", "A")];
-            assert_eq!(
-                conversation
-                    .submit(&client, &endpoint, "synthetic-key", &valid)
-                    .await,
-                Err(FAILED)
-            );
-            assert_eq!(conversation.turn(), &original);
-            let final_turn = conversation
-                .submit(&client, &endpoint, "synthetic-key", &valid)
-                .await
-                .unwrap();
-            assert_eq!(final_turn.text, "Done");
-            assert!(final_turn.calls.is_empty());
-            assert_eq!(
-                final_turn.usage,
-                Some(TokenUsage {
-                    input_tokens: Some(4),
-                    output_tokens: Some(2)
-                })
-            );
-            assert_eq!(
-                conversation
-                    .submit(&client, &endpoint, "synthetic-key", &valid)
-                    .await,
-                Err(Error::InvalidToolResults)
-            );
+            assert_two_call_retry(
+                &mut conversation,
+                &client,
+                &endpoint,
+                FAILED,
+                ToolTurn {
+                    text: "Done".into(),
+                    calls: vec![],
+                    usage: Some(TokenUsage {
+                        input_tokens: Some(4),
+                        output_tokens: Some(2),
+                    }),
+                },
+            )
+            .await;
         })
         .await;
     }

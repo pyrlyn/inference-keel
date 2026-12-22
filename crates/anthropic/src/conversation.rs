@@ -1,9 +1,9 @@
 //! Completed local tool turns using native Messages replay.
 use super::{EFFORT_API_VERSION, MAX_OUTPUT_TOKENS, PROVIDER, Usage, tools};
-use inference_keel_core::{Capability, Error, FunctionCall, FunctionResult, ToolRequest, ToolTurn};
+use inference_keel_core::{Capability, Error, FunctionCall, FunctionResult, ToolTurn};
 use inference_keel_http::{
     MAX_FUNCTION_ARGUMENT_BYTES, MAX_FUNCTION_CALLS,
-    conversation::{State, bounded_json, ordered_results, validate_input},
+    conversation::{Protocol, bounded_json},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -15,10 +15,11 @@ const UNSUPPORTED: Error = Error::Unsupported {
     capability: Capability::ToolResults,
 };
 
-/// Private replay state; no Debug or serialization, no stored key.
-pub struct Conversation {
-    state: State,
-}
+/// A private local conversation using the native MessagesProtocol wire format.
+pub type Conversation = inference_keel_http::conversation::Conversation<MessagesProtocol>;
+
+/// Native provider protocol; not an application-level tool execution API.
+pub struct MessagesProtocol;
 
 #[derive(Serialize)]
 struct Request<'a> {
@@ -49,81 +50,49 @@ struct Response {
     usage: Option<Usage>,
 }
 
-impl Conversation {
-    pub async fn start(
-        http: &reqwest::Client,
-        endpoint: &str,
-        api_key: &str,
-        input: ToolRequest<'_>,
-    ) -> Result<Self, Error> {
-        validate_input(input)?;
-        let tools = tools::definitions(input.tools)?;
-        let history = vec![json!({"role":"user","content":input.prompt})];
-        let (history, turn) =
-            request(http, endpoint, api_key, input.model, &tools, history).await?;
-        Ok(Self {
-            state: State::new(input.model, tools, history, turn),
-        })
+impl Protocol for MessagesProtocol {
+    fn definitions(tools: &[inference_keel_core::FunctionTool]) -> Result<Vec<Value>, Error> {
+        tools::definitions(tools)
     }
 
-    pub fn turn(&self) -> &ToolTurn {
-        &self.state.turn
-    }
-
-    pub async fn submit(
-        &mut self,
-        http: &reqwest::Client,
-        endpoint: &str,
-        api_key: &str,
-        results: &[FunctionResult],
-    ) -> Result<&ToolTurn, Error> {
-        let ordered = ordered_results(&self.state.turn.calls, results)?;
-        let content=ordered.into_iter().map(|result|json!({"type":"tool_result","tool_use_id":result.call_id,"content":result.output})).collect::<Vec<_>>();
-        let mut history = self.state.history.clone();
+    fn append_results(history: &mut Vec<Value>, results: &[&FunctionResult]) {
+        let content = results.iter().map(|result| json!({"type":"tool_result","tool_use_id":result.call_id,"content":result.output})).collect::<Vec<_>>();
         history.push(json!({"role":"user","content":content}));
-        let (history, turn) = request(
-            http,
-            endpoint,
-            api_key,
-            &self.state.model,
-            &self.state.tools,
-            history,
-        )
-        .await?;
-        Ok(self.state.commit(history, turn))
     }
-}
 
-async fn request(
-    http: &reqwest::Client,
-    endpoint: &str,
-    api_key: &str,
-    model: &str,
-    tools: &[Value],
-    mut history: Vec<Value>,
-) -> Result<(Vec<Value>, ToolTurn), Error> {
-    let mut key = reqwest::header::HeaderValue::from_str(api_key)
-        .ok()
-        .filter(|key| !key.as_bytes().iter().all(u8::is_ascii_whitespace))
-        .ok_or(FAILED)?;
-    key.set_sensitive(true);
-    let body = bounded_json(&Request::new(model, tools, &history))?;
-    let bytes = inference_keel_http::report_bytes(
-        http.post(endpoint)
+    const PROVIDER: inference_keel_core::Provider = PROVIDER;
+
+    fn body(model: &str, tools: &[Value], history: &[Value]) -> Result<Vec<u8>, Error> {
+        bounded_json(&Request::new(model, tools, history))
+    }
+
+    fn authenticated_request(
+        http: &reqwest::Client,
+        endpoint: &str,
+        api_key: &str,
+    ) -> Result<reqwest::RequestBuilder, Error> {
+        let mut key = reqwest::header::HeaderValue::from_str(api_key)
+            .ok()
+            .filter(|key| !key.as_bytes().iter().all(u8::is_ascii_whitespace))
+            .ok_or(FAILED)?;
+        key.set_sensitive(true);
+        Ok(http
+            .post(endpoint)
             .header("x-api-key", key)
-            .header("anthropic-version", EFFORT_API_VERSION)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body),
-        PROVIDER,
-    )
-    .await?;
-    let response: Response = serde_json::from_slice(&bytes).map_err(|_| FAILED)?;
-    let turn = validate_response(&response, tools, &history)?;
-    // Preserve the entire native assistant message, never reconstruct its
-    // signed thinking blocks from normalized output.
-    history.push(json!({"role":"assistant","content":response.content}));
-    bounded_json(&Request::new(model, tools, &history))?;
-    Ok((history, turn))
+            .header("anthropic-version", EFFORT_API_VERSION))
+    }
+
+    fn apply_response(
+        bytes: &[u8],
+        tools: &[Value],
+        history: &mut Vec<Value>,
+    ) -> Result<ToolTurn, Error> {
+        let response: Response = serde_json::from_slice(bytes).map_err(|_| FAILED)?;
+        let turn = validate_response(&response, tools, history)?;
+        // Preserve complete native assistant content, including signed blocks.
+        history.push(json!({"role":"assistant","content":response.content}));
+        Ok(turn)
+    }
 }
 
 fn validate_response(
@@ -214,8 +183,8 @@ fn validate_response(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use inference_keel_core::{FunctionTool, TokenUsage};
-    use inference_keel_test_support::{Exchange, run};
+    use inference_keel_core::{FunctionTool, TokenUsage, ToolRequest};
+    use inference_keel_test_support::{Exchange, assert_two_call_retry, run};
 
     fn tool() -> FunctionTool {
         FunctionTool {
@@ -252,13 +221,6 @@ mod tests {
             },
         )
         .await
-    }
-
-    fn result(id: &str, output: &str) -> FunctionResult {
-        FunctionResult {
-            call_id: id.into(),
-            output: output.into(),
-        }
     }
 
     #[tokio::test]
@@ -298,48 +260,21 @@ mod tests {
                 prior.calls[0].arguments_json,
                 r#"{"amount":123456789012345678901234567890}"#
             );
-            for invalid in [
-                vec![],
-                vec![result("tool_a", "A")],
-                vec![result("tool_a", "A"), result("tool_a", "B")],
-                vec![result("tool_a", "A"), result("unknown", "B")],
-            ] {
-                assert_eq!(
-                    conversation
-                        .submit(&client, &endpoint, "synthetic-key", &invalid)
-                        .await,
-                    Err(Error::InvalidToolResults)
-                );
-            }
-            let results = [result("tool_b", "B"), result("tool_a", "A")];
-            assert_eq!(
-                conversation
-                    .submit(&client, &endpoint, "synthetic-key", &results)
-                    .await,
-                Err(FAILED)
-            );
-            assert_eq!(conversation.turn(), &prior);
-            let final_turn = conversation
-                .submit(&client, &endpoint, "synthetic-key", &results)
-                .await
-                .unwrap();
-            assert_eq!(
-                final_turn,
-                &ToolTurn {
+            assert_two_call_retry(
+                &mut conversation,
+                &client,
+                &endpoint,
+                FAILED,
+                ToolTurn {
                     text: "Done".into(),
                     calls: vec![],
                     usage: Some(TokenUsage {
                         input_tokens: Some(10),
-                        output_tokens: Some(4)
-                    })
-                }
-            );
-            assert_eq!(
-                conversation
-                    .submit(&client, &endpoint, "synthetic-key", &results)
-                    .await,
-                Err(Error::InvalidToolResults)
-            );
+                        output_tokens: Some(4),
+                    }),
+                },
+            )
+            .await;
         })
         .await;
     }

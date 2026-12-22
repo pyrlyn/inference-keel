@@ -58,28 +58,99 @@ pub fn ordered_results<'a>(
         .collect()
 }
 
-/// Internal adapter state. Deliberately lacks Debug and serialization.
-pub struct State {
-    pub model: String,
-    pub tools: Vec<Value>,
-    pub history: Vec<Value>,
-    pub turn: ToolTurn,
+/// A native replay protocol. Implementations own their wire schema and
+/// response validation; the shared conversation owns transactional history.
+pub trait Protocol {
+    fn definitions(tools: &[inference_keel_core::FunctionTool]) -> Result<Vec<Value>, Error>;
+
+    fn append_results(history: &mut Vec<Value>, results: &[&FunctionResult]);
+
+    const PROVIDER: inference_keel_core::Provider;
+
+    fn body(model: &str, tools: &[Value], history: &[Value]) -> Result<Vec<u8>, Error>;
+
+    fn authenticated_request(
+        http: &reqwest::Client,
+        endpoint: &str,
+        api_key: &str,
+    ) -> Result<reqwest::RequestBuilder, Error>;
+
+    fn apply_response(
+        bytes: &[u8],
+        tools: &[Value],
+        history: &mut Vec<Value>,
+    ) -> Result<ToolTurn, Error>;
 }
 
-impl State {
-    pub fn new(model: &str, tools: Vec<Value>, history: Vec<Value>, turn: ToolTurn) -> Self {
-        Self {
-            model: model.into(),
+/// Private, bounded local replay state. Deliberately lacks Debug, serde,
+/// raw-history access and credential fields.
+pub struct Conversation<P> {
+    model: String,
+    tools: Vec<Value>,
+    history: Vec<Value>,
+    turn: ToolTurn,
+    protocol: std::marker::PhantomData<P>,
+}
+
+impl<P: Protocol> Conversation<P> {
+    pub async fn start(
+        http: &reqwest::Client,
+        endpoint: &str,
+        api_key: &str,
+        input: ToolRequest<'_>,
+    ) -> Result<Self, Error> {
+        validate_input(input)?;
+        let tools = P::definitions(input.tools)?;
+        let history = vec![serde_json::json!({"role":"user","content":input.prompt})];
+        let (history, turn) =
+            send_turn::<P>(http, endpoint, api_key, input.model, &tools, history).await?;
+        Ok(Self {
+            model: input.model.into(),
             tools,
             history,
             turn,
-        }
+            protocol: std::marker::PhantomData,
+        })
     }
-    pub fn commit(&mut self, history: Vec<Value>, turn: ToolTurn) -> &ToolTurn {
-        self.history = history;
-        self.turn = turn;
+
+    pub fn turn(&self) -> &ToolTurn {
         &self.turn
     }
+
+    pub async fn submit(
+        &mut self,
+        http: &reqwest::Client,
+        endpoint: &str,
+        api_key: &str,
+        results: &[FunctionResult],
+    ) -> Result<&ToolTurn, Error> {
+        let ordered = ordered_results(&self.turn.calls, results)?;
+        let mut history = self.history.clone();
+        P::append_results(&mut history, &ordered);
+        let (history, turn) =
+            send_turn::<P>(http, endpoint, api_key, &self.model, &self.tools, history).await?;
+        self.history = history;
+        self.turn = turn;
+        Ok(&self.turn)
+    }
+}
+
+async fn send_turn<P: Protocol>(
+    http: &reqwest::Client,
+    endpoint: &str,
+    api_key: &str,
+    model: &str,
+    tools: &[Value],
+    mut history: Vec<Value>,
+) -> Result<(Vec<Value>, ToolTurn), Error> {
+    let request = P::authenticated_request(http, endpoint, api_key)?
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(P::body(model, tools, &history)?);
+    let bytes = super::report_bytes(request, P::PROVIDER).await?;
+    let turn = P::apply_response(&bytes, tools, &mut history)?;
+    // Bound retained context as well as transmitted bytes.
+    P::body(model, tools, &history)?;
+    Ok((history, turn))
 }
 
 pub fn bounded_json(value: &impl Serialize) -> Result<Vec<u8>, Error> {

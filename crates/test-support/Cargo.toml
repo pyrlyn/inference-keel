@@ -5,6 +5,8 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+inference-keel-core = { path = "../core" }
+inference-keel-http = { path = "../http" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
