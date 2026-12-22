@@ -7,6 +7,7 @@ use inference_keel_core::{
     Error, EventStream, Provider, ReasoningEffort, StreamEvent, TokenUsage, ToolRequest,
 };
 
+pub mod conversation;
 mod tools;
 
 const PROVIDER: Provider = Provider::Anthropic;

@@ -597,6 +597,7 @@ dependencies = [
  "futures-util",
  "inference-keel-core",
  "reqwest",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-util",

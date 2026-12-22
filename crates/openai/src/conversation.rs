@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-const LIMIT: usize = 4 * 1024 * 1024;
+#[cfg(test)]
+use inference_keel_http::conversation::LIMIT;
+use inference_keel_http::conversation::{State, bounded_json, validate_input};
 const FAILED: Error = Error::RequestFailed(PROVIDER);
 const UNSUPPORTED: Error = Error::Unsupported {
     provider: PROVIDER,
@@ -18,10 +20,7 @@ const UNSUPPORTED: Error = Error::Unsupported {
 /// Local, in-memory conversation. No Debug, serde, raw-history accessor or
 /// credential field: opaque reasoning data is only replayed to the provider.
 pub struct Conversation {
-    model: String,
-    tools: Vec<Value>,
-    history: Vec<Value>,
-    turn: ToolTurn,
+    state: State,
 }
 
 #[derive(Serialize)]
@@ -62,35 +61,19 @@ impl Conversation {
         api_key: &str,
         input: ToolRequest<'_>,
     ) -> Result<Self, Error> {
-        if input.prompt.trim().is_empty() {
-            return Err(Error::EmptyPrompt);
-        }
-        if input.prompt.len() > LIMIT || input.model.len() > LIMIT {
-            return Err(Error::ToolContextTooLarge);
-        }
-        let tool_bytes = input.tools.iter().fold(0usize, |sum, tool| {
-            sum.saturating_add(tool.name.len())
-                .saturating_add(tool.description.len())
-                .saturating_add(tool.parameters_json.len())
-        });
-        if tool_bytes > LIMIT {
-            return Err(Error::ToolContextTooLarge);
-        }
+        validate_input(input)?;
         let tools = tools::definitions(input.tools)?;
         let history = vec![json!({"role":"user", "content":input.prompt})];
         let (history, turn) =
             request(http, endpoint, api_key, input.model, &tools, history).await?;
         Ok(Self {
-            model: input.model.into(),
-            tools,
-            history,
-            turn,
+            state: State::new(input.model, tools, history, turn),
         })
     }
 
     /// Read the last successful turn, with no reasoning payloads.
     pub fn turn(&self) -> &ToolTurn {
-        &self.turn
+        &self.state.turn
     }
 
     /// Submit exactly one result for each pending call. Commit local state
@@ -102,14 +85,19 @@ impl Conversation {
         api_key: &str,
         results: &[FunctionResult],
     ) -> Result<&ToolTurn, Error> {
-        let ordered = ordered_results(&self.turn.calls, results)?;
-        let mut history = self.history.clone();
+        let ordered = ordered_results(&self.state.turn.calls, results)?;
+        let mut history = self.state.history.clone();
         history.extend(ordered);
-        let (history, turn) =
-            request(http, endpoint, api_key, &self.model, &self.tools, history).await?;
-        self.history = history;
-        self.turn = turn;
-        Ok(&self.turn)
+        let (history, turn) = request(
+            http,
+            endpoint,
+            api_key,
+            &self.state.model,
+            &self.state.tools,
+            history,
+        )
+        .await?;
+        Ok(self.state.commit(history, turn))
     }
 }
 
@@ -117,52 +105,8 @@ fn ordered_results(
     calls: &[FunctionCall],
     results: &[FunctionResult],
 ) -> Result<Vec<Value>, Error> {
-    if calls.is_empty() || calls.len() != results.len() {
-        return Err(Error::InvalidToolResults);
-    }
-    let mut total = 0usize;
-    let mut seen = HashSet::new();
-    for result in results {
-        if !seen.insert(result.call_id.as_str()) {
-            return Err(Error::InvalidToolResults);
-        }
-        total = total
-            .saturating_add(result.output.len())
-            .saturating_add(result.call_id.len());
-        if total > LIMIT {
-            return Err(Error::ToolContextTooLarge);
-        }
-    }
-    calls
-        .iter()
-        .map(|call| {
-            let result = results
-                .iter()
-                .find(|r| r.call_id == call.call_id)
-                .ok_or(Error::InvalidToolResults)?;
-            Ok(json!({"type":"function_call_output","call_id":call.call_id,"output":result.output}))
-        })
-        .collect()
-}
-
-fn bounded_json(value: &impl Serialize) -> Result<Vec<u8>, Error> {
-    // Reject before growing the serialized buffer beyond the configured limit.
-    struct Bounded(Vec<u8>);
-    impl std::io::Write for Bounded {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if bytes.len() > LIMIT - self.0.len() {
-                return Err(std::io::Error::other("context too large"));
-            }
-            self.0.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut buffer = Bounded(Vec::new());
-    serde_json::to_writer(&mut buffer, value).map_err(|_| Error::ToolContextTooLarge)?;
-    Ok(buffer.0)
+    Ok(inference_keel_http::conversation::ordered_results(calls,results)?.into_iter()
+        .map(|result| json!({"type":"function_call_output","call_id":result.call_id,"output":result.output})).collect())
 }
 
 async fn request(

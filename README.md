@@ -19,7 +19,7 @@ cargo run --features ollama --example stream -- ollama YOUR_INSTALLED_MODEL "Hel
 | --- | --- | --- |
 | `ollama` | Native local chat | None; loopback only in the facade |
 | `openai` | OpenAI Responses, function calls and stateless result continuation | `OPENAI_API_KEY` for text; explicit key for tool requests |
-| `anthropic` | Claude Messages and function-call proposals | `ANTHROPIC_API_KEY` for text; explicit key for tools |
+| `anthropic` | Claude Messages, function calls and stateless result continuation | `ANTHROPIC_API_KEY` for text; explicit key for tools |
 | `gemini` | Gemini Developer API | `GEMINI_API_KEY` |
 | `account-openai` | OpenAI organization usage/cost | Explicit admin key |
 | `account-anthropic` | Claude organization usage/cost | Explicit reporting key |
