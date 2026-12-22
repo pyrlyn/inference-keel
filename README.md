@@ -18,7 +18,7 @@ cargo run --features ollama --example stream -- ollama YOUR_INSTALLED_MODEL "Hel
 | Feature | Protocol or capability | Credentials |
 | --- | --- | --- |
 | `ollama` | Native local chat | None; loopback only in the facade |
-| `openai` | OpenAI Responses | `OPENAI_API_KEY` |
+| `openai` | OpenAI Responses and function-call proposals | `OPENAI_API_KEY` for text; explicit key for tool requests |
 | `anthropic` | Claude Messages | `ANTHROPIC_API_KEY` |
 | `gemini` | Gemini Developer API | `GEMINI_API_KEY` |
 | `account-openai` | OpenAI organization usage/cost | Explicit admin key |
@@ -39,3 +39,4 @@ made when building or testing. The crate is not published.
 - [Model reasoning effort controls](docs/reasoning.md)
 - [Account usage and cost reporting](docs/account-reporting.md)
 - [Ollama Cloud account usage and balances](docs/ollama-cloud.md)
+- [Function-call proposals](docs/tool-calling.md)

@@ -47,6 +47,7 @@ pub enum Error {
     InvalidReportCursor,
     MissingAdminCredential(Provider),
     MissingCloudCredential(Provider),
+    InvalidToolDefinition,
     InvalidModel,
     EmptyPrompt,
     RequestFailed(Provider),
@@ -73,6 +74,9 @@ impl fmt::Display for Error {
             }
             Self::MissingCloudCredential(p) => {
                 write!(f, "supply an explicit cloud credential for {p:?}")
+            }
+            Self::InvalidToolDefinition => {
+                f.write_str("invalid or duplicate function tool definition")
             }
             Self::InvalidModel => f.write_str("supply an unqualified model name, without spaces"),
             Self::EmptyPrompt => f.write_str("the prompt is empty"),
@@ -121,12 +125,17 @@ pub struct TokenUsage {
 pub enum StreamEvent {
     TextDelta(String),
     Usage(TokenUsage),
+    /// A function call proposed by a successfully completed response.
+    ToolCall(FunctionCall),
 }
 
 pub type EventStream = Pin<Box<dyn Stream<Item = Result<StreamEvent, Error>> + Send>>;
 
 /// A stream of text deltas, not cumulative text.
 pub type TextStream = Pin<Box<dyn Stream<Item = Result<String, Error>> + Send>>;
+
+mod tools;
+pub use tools::*;
 
 mod cloud_account;
 pub use cloud_account::*;

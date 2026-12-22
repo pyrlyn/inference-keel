@@ -1,7 +1,11 @@
 #![forbid(unsafe_code)]
 use futures_util::{Stream, StreamExt, stream};
-use inference_keel_core::{Error, EventStream, Provider, ReasoningEffort, StreamEvent, TokenUsage};
+use inference_keel_core::{
+    Error, EventStream, Provider, ReasoningEffort, StreamEvent, TokenUsage, ToolRequest,
+};
 use serde::{Deserialize, Serialize};
+
+mod tools;
 
 const PROVIDER: Provider = Provider::OpenAi;
 
@@ -9,6 +13,8 @@ const PROVIDER: Provider = Provider::OpenAi;
 struct Request<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Vec<serde_json::Value>>,
     model: &'a str,
     input: &'a str,
     stream: bool,
@@ -21,12 +27,17 @@ struct Envelope<'a> {
     kind: &'a str,
     delta: Option<String>,
     response: Option<CompletedResponse>,
+    output_index: Option<u64>,
+    item_id: Option<String>,
+    item: Option<tools::Item>,
+    arguments: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct CompletedResponse {
     status: Option<String>,
     usage: Option<RawUsage>,
+    output: Option<Vec<tools::Item>>,
 }
 
 #[derive(Deserialize)]
@@ -69,6 +80,7 @@ pub async fn stream_chat_with_effort(
 fn request<'a>(model: &'a str, prompt: &'a str, wire: Option<serde_json::Value>) -> Request<'a> {
     Request {
         reasoning: wire,
+        tools: None,
         model,
         input: prompt,
         stream: true,
@@ -84,6 +96,44 @@ async fn stream_chat_inner(
     prompt: &str,
     wire: Option<serde_json::Value>,
 ) -> Result<EventStream, Error> {
+    send(
+        http,
+        endpoint,
+        api_key,
+        request(model, prompt, wire),
+        tools::Calls::default(),
+    )
+    .await
+}
+
+pub async fn stream_with_tools(
+    http: &reqwest::Client,
+    endpoint: &str,
+    api_key: &str,
+    input: ToolRequest<'_>,
+) -> Result<EventStream, Error> {
+    if input.prompt.trim().is_empty() {
+        return Err(Error::EmptyPrompt);
+    }
+    let mut request = request(input.model, input.prompt, None);
+    request.tools = Some(tools::definitions(input.tools)?);
+    send(
+        http,
+        endpoint,
+        api_key,
+        request,
+        tools::Calls::new(input.tools),
+    )
+    .await
+}
+
+async fn send(
+    http: &reqwest::Client,
+    endpoint: &str,
+    api_key: &str,
+    request: Request<'_>,
+    calls: tools::Calls,
+) -> Result<EventStream, Error> {
     if api_key.trim().is_empty() {
         return Err(Error::RequestFailed(PROVIDER));
     }
@@ -91,7 +141,7 @@ async fn stream_chat_inner(
         .post(endpoint)
         .bearer_auth(api_key)
         .header(reqwest::header::ACCEPT, "text/event-stream")
-        .json(&request(model, prompt, wire))
+        .json(&request)
         .send()
         .await
         .map_err(|_| Error::RequestFailed(PROVIDER))?;
@@ -99,60 +149,93 @@ async fn stream_chat_inner(
     if !response.status().is_success() {
         return Err(Error::RequestFailed(PROVIDER));
     }
-    Ok(decode(inference_keel_http::events(response, PROVIDER)))
+    Ok(decode_with_calls(
+        inference_keel_http::events(response, PROVIDER),
+        calls,
+    ))
 }
 
+#[cfg(test)]
 fn decode(source: impl Stream<Item = Result<String, Error>> + Send + 'static) -> EventStream {
+    decode_with_calls(source, tools::Calls::default())
+}
+
+fn decode_with_calls(
+    source: impl Stream<Item = Result<String, Error>> + Send + 'static,
+    calls: tools::Calls,
+) -> EventStream {
     Box::pin(stream::try_unfold(
-        (Box::pin(source), false),
-        |(mut source, terminated)| async move {
-            if terminated {
-                return Ok(None);
-            }
-            while let Some(payload) = source.next().await {
-                let payload = payload?;
-                let event: Envelope<'_> =
-                    serde_json::from_str(&payload).map_err(|_| Error::StreamFailed(PROVIDER))?;
+        (
+            Box::pin(source),
+            calls,
+            std::collections::VecDeque::new(),
+            false,
+        ),
+        |(mut source, mut calls, mut pending, mut terminated)| async move {
+            loop {
+                if let Some(event) = pending.pop_front() {
+                    return Ok(Some((event, (source, calls, pending, terminated))));
+                }
+                if terminated {
+                    return Ok(None);
+                }
+                let failure = Error::StreamFailed(PROVIDER);
+                let payload = source.next().await.ok_or(failure)??;
+                let event: Envelope<'_> = serde_json::from_str(&payload).map_err(|_| failure)?;
                 match event.kind {
                     "response.output_text.delta" => {
-                        let delta = event.delta.ok_or(Error::StreamFailed(PROVIDER))?;
+                        let delta = event.delta.ok_or(failure)?;
                         if !delta.is_empty() {
-                            return Ok(Some((StreamEvent::TextDelta(delta), (source, false))));
+                            pending.push_back(StreamEvent::TextDelta(delta));
                         }
                     }
+                    "response.output_item.added" => {
+                        calls.added(event.output_index, event.item.ok_or(failure)?)?
+                    }
+                    "response.output_item.done" => {
+                        calls.done(event.output_index, event.item.ok_or(failure)?)?
+                    }
+                    "response.function_call_arguments.delta" => calls.arguments(
+                        event.output_index,
+                        event.item_id.as_deref(),
+                        event.delta,
+                        false,
+                    )?,
+                    "response.function_call_arguments.done" => calls.arguments(
+                        event.output_index,
+                        event.item_id.as_deref(),
+                        event.arguments,
+                        true,
+                    )?,
                     "response.completed" => {
-                        let completed = event.response.ok_or(Error::StreamFailed(PROVIDER))?;
+                        let completed = event.response.ok_or(failure)?;
                         if completed
                             .status
                             .as_deref()
                             .is_some_and(|status| status != "completed")
                         {
-                            return Err(Error::StreamFailed(PROVIDER));
+                            return Err(failure);
                         }
+                        let finished = calls.finish(completed.output)?;
+                        pending.extend(finished.into_iter().map(StreamEvent::ToolCall));
                         if let Some(usage) = completed.usage
                             && (usage.input_tokens.is_some() || usage.output_tokens.is_some())
                         {
-                            return Ok(Some((
-                                StreamEvent::Usage(TokenUsage {
-                                    input_tokens: usage.input_tokens,
-                                    output_tokens: usage.output_tokens,
-                                }),
-                                (source, true),
-                            )));
+                            pending.push_back(StreamEvent::Usage(TokenUsage {
+                                input_tokens: usage.input_tokens,
+                                output_tokens: usage.output_tokens,
+                            }));
                         }
-                        return Ok(None);
+                        terminated = true;
                     }
                     "response.failed"
                     | "response.incomplete"
                     | "response.refusal.delta"
                     | "response.refusal.done"
-                    | "error" => {
-                        return Err(Error::StreamFailed(PROVIDER));
-                    }
+                    | "error" => return Err(failure),
                     _ => {}
                 }
             }
-            Err(Error::StreamFailed(PROVIDER))
         },
     ))
 }
@@ -241,6 +324,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Request {
                 reasoning: None,
+                tools: None,
                 model: "test-model",
                 input: "synthetic prompt",
                 stream: true,

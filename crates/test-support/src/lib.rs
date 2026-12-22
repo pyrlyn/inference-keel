@@ -2,7 +2,7 @@
 //! Shared bounded, synthetic loopback HTTP fixtures for adapter tests.
 //! Only a dev-dependency of the adapters; no production client uses this.
 use serde_json::Value;
-use std::{future::Future, time::Duration};
+use std::{borrow::Cow, future::Future, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -14,16 +14,20 @@ pub struct Exchange<'a> {
     headers: Vec<(&'a str, &'a str)>,
     body_fields: Option<Value>,
     response_type: &'a str,
-    response_body: &'a str,
+    response_body: Cow<'a, str>,
 }
 impl<'a> Exchange<'a> {
-    pub fn new(request_line: &'a str, response_type: &'a str, response_body: &'a str) -> Self {
+    pub fn new(
+        request_line: &'a str,
+        response_type: &'a str,
+        response_body: impl Into<Cow<'a, str>>,
+    ) -> Self {
         Self {
             request_line,
             headers: Vec::new(),
             body_fields: None,
             response_type,
-            response_body,
+            response_body: response_body.into(),
         }
     }
     pub fn header(mut self, name: &'a str, value: &'a str) -> Self {

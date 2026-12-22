@@ -4,9 +4,9 @@
 pub use inference_keel_core::{
     AccountCostRow, AccountUsageRow, Capability, CloudCreditBalance, CloudPeriod, CloudUsageBucket,
     CloudUsageGranularity, CloudUsageMetrics, CloudUsageRange, CloudUsageReport, CloudUsageScope,
-    CurrencyUnit, Error, EventStream, IncludedCloudBalance, LegacyLimit, ModelInfo, Provider,
-    ReasoningEffort, ReasoningEfforts, ReportPage, ReportRange, ReportedAmount, StreamEvent,
-    TextStream, TokenUsage,
+    CurrencyUnit, Error, EventStream, FunctionCall, FunctionTool, IncludedCloudBalance,
+    LegacyLimit, ModelInfo, Provider, ReasoningEffort, ReasoningEfforts, ReportPage, ReportRange,
+    ReportedAmount, StreamEvent, TextStream, TokenUsage, ToolRequest,
 };
 
 use futures_util::StreamExt;
@@ -58,6 +58,9 @@ impl Client {
         ) {
             return (provider == Provider::OpenAi && cfg!(feature = "account-openai"))
                 || (provider == Provider::Anthropic && cfg!(feature = "account-anthropic"));
+        }
+        if capability == Capability::ToolCalls {
+            return provider == Provider::OpenAi && cfg!(feature = "openai");
         }
         let enabled = (provider == Provider::Ollama && cfg!(feature = "ollama"))
             || (provider == Provider::OpenAi && cfg!(feature = "openai"))
@@ -295,6 +298,33 @@ impl Client {
         })))
     }
 
+    /// Propose function calls without executing them. The key is supplied explicitly.
+    pub async fn stream_with_tools(
+        &self,
+        provider: Provider,
+        #[allow(unused_variables)] api_key: &str,
+        request: ToolRequest<'_>,
+    ) -> Result<EventStream, Error> {
+        self.require(provider, Capability::ToolCalls)?;
+        validate_model(request.model)?;
+        if request.prompt.trim().is_empty() {
+            return Err(Error::EmptyPrompt);
+        }
+        #[cfg(feature = "openai")]
+        return inference_keel_openai::stream_with_tools(
+            &self.cloud,
+            "https://api.openai.com/v1/responses",
+            api_key,
+            request,
+        )
+        .await;
+        #[cfg(not(feature = "openai"))]
+        Err(Error::Unsupported {
+            provider,
+            capability: Capability::ToolCalls,
+        })
+    }
+
     /// Streams data only to the chosen provider, never falling back to another service.
     pub async fn stream(
         &self,
@@ -514,11 +544,11 @@ mod tests {
                 || (provider == Provider::Anthropic && cfg!(feature = "account-anthropic"));
             assert_eq!(client.supports(provider, Capability::AccountUsage), reports);
             assert_eq!(client.supports(provider, Capability::AccountCost), reports);
-            for capability in [
-                Capability::ToolCalls,
-                Capability::StructuredOutput,
-                Capability::OAuthSignIn,
-            ] {
+            assert_eq!(
+                client.supports(provider, Capability::ToolCalls),
+                provider == Provider::OpenAi && enabled
+            );
+            for capability in [Capability::StructuredOutput, Capability::OAuthSignIn] {
                 assert!(!client.supports(provider, capability));
                 assert_eq!(
                     client.require(provider, capability),
@@ -528,6 +558,31 @@ mod tests {
                     })
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_calls_require_explicit_enabled_provider_and_valid_definitions() {
+        let client = Client::new().unwrap();
+        for provider in [
+            Provider::OpenAi,
+            Provider::Anthropic,
+            Provider::Gemini,
+            Provider::Ollama,
+            Provider::OllamaCloud,
+        ] {
+            let expected = if client.supports(provider, Capability::ToolCalls) {
+                Error::InvalidToolDefinition
+            } else {
+                Error::Unsupported {
+                    provider,
+                    capability: Capability::ToolCalls,
+                }
+            };
+            assert!(
+                matches!(client.stream_with_tools(provider, "", ToolRequest {model:"fixture",prompt:"fixture",tools:&[]}).await,
+                Err(error) if error == expected)
+            );
         }
     }
 
