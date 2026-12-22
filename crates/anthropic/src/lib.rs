@@ -3,16 +3,20 @@ use futures_util::{Stream, StreamExt, stream};
 use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
 
-use inference_keel_core::{Error, EventStream, Provider, StreamEvent, TokenUsage};
+use inference_keel_core::{Error, EventStream, Provider, ReasoningEffort, StreamEvent, TokenUsage};
 
 const PROVIDER: Provider = Provider::Anthropic;
 const API_VERSION: &str = "2023-06-01";
+// The effort guide documents output_config against this API version.
+const EFFORT_API_VERSION: &str = "2026-10-21";
 // The Messages API requires a limit. This initial text-only interface does not
 // yet expose a caller-supplied max_tokens setting.
 const MAX_OUTPUT_TOKENS: u32 = 1024;
 
 #[derive(Serialize)]
 struct Request<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_config: Option<serde_json::Value>,
     model: &'a str,
     messages: [Message<'a>; 1],
     max_tokens: u32,
@@ -32,6 +36,52 @@ pub async fn stream_chat(
     model: &str,
     prompt: &str,
 ) -> Result<EventStream, Error> {
+    stream_chat_inner(http, endpoint, api_key, model, prompt, None).await
+}
+
+pub async fn stream_chat_with_effort(
+    http: &reqwest::Client,
+    endpoint: &str,
+    api_key: &str,
+    model: &str,
+    prompt: &str,
+    effort: &ReasoningEffort,
+    metadata_endpoint: &str,
+) -> Result<EventStream, Error> {
+    let profile = model_efforts(http, metadata_endpoint, api_key, model).await?;
+    inference_keel_core::validate_reasoning_effort(PROVIDER, profile.as_ref(), effort)?;
+    stream_chat_inner(
+        http,
+        endpoint,
+        api_key,
+        model,
+        prompt,
+        Some(inference_keel_http::named_effort_json(PROVIDER, effort)?),
+    )
+    .await
+}
+
+fn request<'a>(model: &'a str, prompt: &'a str, wire: Option<serde_json::Value>) -> Request<'a> {
+    Request {
+        output_config: wire,
+        model,
+        messages: [Message {
+            role: "user",
+            content: prompt,
+        }],
+        max_tokens: MAX_OUTPUT_TOKENS,
+        stream: true,
+    }
+}
+
+async fn stream_chat_inner(
+    http: &reqwest::Client,
+    endpoint: &str,
+    api_key: &str,
+    model: &str,
+    prompt: &str,
+    wire: Option<serde_json::Value>,
+) -> Result<EventStream, Error> {
     let mut api_key = HeaderValue::from_str(api_key)
         .ok()
         .filter(|key| !key.as_bytes().iter().all(u8::is_ascii_whitespace))
@@ -40,17 +90,16 @@ pub async fn stream_chat(
     let response = http
         .post(endpoint)
         .header("x-api-key", api_key)
-        .header("anthropic-version", API_VERSION)
+        .header(
+            "anthropic-version",
+            if wire.is_some() {
+                EFFORT_API_VERSION
+            } else {
+                API_VERSION
+            },
+        )
         .header("accept", "text/event-stream")
-        .json(&Request {
-            model,
-            messages: [Message {
-                role: "user",
-                content: prompt,
-            }],
-            max_tokens: MAX_OUTPUT_TOKENS,
-            stream: true,
-        })
+        .json(&request(model, prompt, wire))
         .send()
         .await
         .map_err(|_| Error::RequestFailed(PROVIDER))?;
@@ -370,3 +419,98 @@ pub use models::list_models;
 
 mod effort;
 pub use effort::model_efforts;
+
+#[cfg(test)]
+mod effort_wire_tests {
+    use super::*;
+    use inference_keel_test_support::assert_optional_json_field;
+    use serde_json::json;
+    #[test]
+    fn selected_effort_uses_native_wire_shape() {
+        let actual = inference_keel_http::named_effort_json(
+            PROVIDER,
+            &ReasoningEffort::Named("high".into()),
+        )
+        .unwrap();
+        assert_eq!(actual, json!({"effort":"high"}));
+        assert_optional_json_field("output_config", actual, |wire| {
+            request("fixture", "prompt", wire)
+        });
+        assert_eq!(
+            inference_keel_http::named_effort_json(PROVIDER, &ReasoningEffort::Toggle(false)),
+            Err(Error::InvalidReasoningEffort(PROVIDER))
+        );
+    }
+}
+
+#[cfg(test)]
+mod effort_http_tests {
+    use super::*;
+    use inference_keel_test_support::{Exchange, run};
+    use serde_json::json;
+    fn model_metadata(body: &'static str) -> Exchange<'static> {
+        Exchange::new(
+            "GET /v1/models/fixture-claude HTTP/1.1",
+            "application/json",
+            body,
+        )
+        .header("x-api-key", "synthetic-key")
+        .header("anthropic-version", "2026-10-21")
+    }
+    async fn selected(client: &reqwest::Client, base: &str) -> Result<EventStream, Error> {
+        stream_chat_with_effort(
+            client,
+            &format!("{base}/v1/messages"),
+            "synthetic-key",
+            "fixture-claude",
+            "prompt",
+            &ReasoningEffort::Named("high".into()),
+            &format!("{base}/v1/models"),
+        )
+        .await
+    }
+    #[tokio::test]
+    async fn explicit_effort_reaches_native_http_request_and_streams() {
+        let metadata = model_metadata(
+            r#"{"capabilities":{"effort":{"supported":true,"high":{"supported":true}}}}"#,
+        );
+        let exchange = Exchange::new(
+            "POST /v1/messages HTTP/1.1",
+            "text/event-stream",
+            r#"data: {"type":"message_start","message":{}}
+
+data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"fixture"}}
+
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}
+
+data: {"type":"message_stop"}
+
+"#,
+        )
+        .header("anthropic-version", "2026-10-21")
+        .json_fields(json!({"output_config":{"effort":"high"}}));
+        let events = run(vec![metadata, exchange], |client, base| async move {
+            selected(&client, &base)
+                .await
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await
+        })
+        .await;
+        assert_eq!(events, [Ok(StreamEvent::TextDelta("fixture".into()))]);
+    }
+    #[tokio::test]
+    async fn metadata_rejects_invalid_effort_before_generation() {
+        let metadata = model_metadata(
+            r#"{"capabilities":{"effort":{"supported":true,"low":{"supported":true}}}}"#,
+        );
+        let result = run(vec![metadata], |client, base| async move {
+            selected(&client, &base).await
+        })
+        .await;
+        assert!(matches!(
+            result,
+            Err(Error::InvalidReasoningEffort(PROVIDER))
+        ));
+    }
+}

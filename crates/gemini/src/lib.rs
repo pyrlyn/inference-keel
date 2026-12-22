@@ -2,7 +2,7 @@
 //! Gemini Developer API GenerateContent adapter. See
 //! https://ai.google.dev/api/generate-content and https://ai.google.dev/gemini-api/docs/api-key.
 use futures_util::{Stream, StreamExt, stream};
-use inference_keel_core::{Error, EventStream, Provider, StreamEvent, TokenUsage};
+use inference_keel_core::{Error, EventStream, Provider, ReasoningEffort, StreamEvent, TokenUsage};
 use reqwest::{Client, Url, header::HeaderValue};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -13,6 +13,8 @@ const STREAM_FAILED: Error = Error::StreamFailed(PROVIDER);
 
 #[derive(Serialize)]
 struct Request<'a> {
+    #[serde(skip_serializing_if = "Option::is_none", rename = "generationConfig")]
+    generation_config: Option<serde_json::Value>,
     contents: [Input<'a>; 1],
 }
 
@@ -113,6 +115,58 @@ pub async fn stream_chat(
     model: &str,
     prompt: &str,
 ) -> Result<EventStream, Error> {
+    stream_chat_inner(http, endpoint, api_key, model, prompt, None).await
+}
+
+pub async fn stream_chat_with_effort(
+    http: &Client,
+    endpoint: &str,
+    api_key: &str,
+    model: &str,
+    prompt: &str,
+    effort: &ReasoningEffort,
+) -> Result<EventStream, Error> {
+    let profile = reasoning_efforts(model);
+    inference_keel_core::validate_reasoning_effort(PROVIDER, profile.as_ref(), effort)?;
+    stream_chat_inner(
+        http,
+        endpoint,
+        api_key,
+        model,
+        prompt,
+        Some(effort_wire(effort)?),
+    )
+    .await
+}
+
+fn effort_wire(effort: &ReasoningEffort) -> Result<serde_json::Value, Error> {
+    let wire = match effort {
+        ReasoningEffort::Named(value) => {
+            serde_json::json!({"thinkingConfig": {"thinkingLevel": value.to_ascii_uppercase()}})
+        }
+        _ => return Err(Error::InvalidReasoningEffort(PROVIDER)),
+    };
+    Ok(wire)
+}
+
+fn request<'a>(prompt: &'a str, wire: Option<serde_json::Value>) -> Request<'a> {
+    Request {
+        generation_config: wire,
+        contents: [Input {
+            role: "user",
+            parts: [InputPart { text: prompt }],
+        }],
+    }
+}
+
+async fn stream_chat_inner(
+    http: &Client,
+    endpoint: &str,
+    api_key: &str,
+    model: &str,
+    prompt: &str,
+    wire: Option<serde_json::Value>,
+) -> Result<EventStream, Error> {
     let url = chat_url(endpoint, model)?;
     let mut key = HeaderValue::from_str(api_key).map_err(|_| REQUEST_FAILED)?;
     if key.is_empty() {
@@ -123,12 +177,7 @@ pub async fn stream_chat(
         .post(url)
         .header("x-goog-api-key", key)
         .header("accept", "text/event-stream")
-        .json(&Request {
-            contents: [Input {
-                role: "user",
-                parts: [InputPart { text: prompt }],
-            }],
-        })
+        .json(&request(prompt, wire))
         .send()
         .await
         .map_err(|_| REQUEST_FAILED)?;
@@ -322,3 +371,49 @@ pub use models::list_models;
 
 mod effort;
 pub use effort::reasoning_efforts;
+
+#[cfg(test)]
+mod effort_wire_tests {
+    use super::*;
+    use inference_keel_test_support::assert_optional_json_field;
+    use serde_json::json;
+    #[test]
+    fn selected_effort_uses_native_wire_shape() {
+        let actual = effort_wire(&ReasoningEffort::Named("high".into())).unwrap();
+        assert_eq!(actual, json!({"thinkingConfig":{"thinkingLevel":"HIGH"}}));
+        assert_optional_json_field("generationConfig", actual, |wire| request("prompt", wire));
+        assert_eq!(
+            effort_wire(&ReasoningEffort::Toggle(false)),
+            Err(Error::InvalidReasoningEffort(PROVIDER))
+        );
+    }
+}
+
+#[cfg(test)]
+mod effort_http_tests {
+    use super::*;
+    use inference_keel_test_support::{Exchange, run};
+    use serde_json::json;
+    #[tokio::test]
+    async fn explicit_effort_reaches_native_http_request_and_streams() {
+        let exchange=Exchange::new("POST /v1beta/models/gemini-3-flash-preview:streamGenerateContent?alt=sse HTTP/1.1","text/event-stream",r#"data: {"candidates":[{"content":{"parts":[{"text":"fixture"}]},"finishReason":"STOP"}]}
+
+"#).header("x-goog-api-key","synthetic-key").json_fields(json!({"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}));
+        let events = run(vec![exchange], |client, base| async move {
+            stream_chat_with_effort(
+                &client,
+                &format!("{base}/v1beta"),
+                "synthetic-key",
+                "gemini-3-flash-preview",
+                "prompt",
+                &ReasoningEffort::Named("high".into()),
+            )
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await
+        })
+        .await;
+        assert_eq!(events, [Ok(StreamEvent::TextDelta("fixture".into()))]);
+    }
+}

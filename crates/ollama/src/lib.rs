@@ -13,6 +13,8 @@ const MAX_LINE_BYTES: usize = 1024 * 1024;
 
 #[derive(Serialize)]
 struct Request<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    think: Option<serde_json::Value>,
     model: &'a str,
     stream: bool,
     messages: [Message<'a>; 1],
@@ -54,16 +56,53 @@ pub async fn stream_chat(
     model: &str,
     prompt: &str,
 ) -> Result<EventStream, Error> {
+    stream_chat_inner(http, endpoint, model, prompt, None).await
+}
+
+pub async fn stream_chat_with_effort(
+    http: &reqwest::Client,
+    endpoint: &str,
+    model: &str,
+    prompt: &str,
+    effort: &ReasoningEffort,
+    metadata_endpoint: &str,
+) -> Result<EventStream, Error> {
+    let profile = reasoning_efforts(http, metadata_endpoint, model).await?;
+    inference_keel_core::validate_reasoning_effort(PROVIDER, profile.as_ref(), effort)?;
+    stream_chat_inner(http, endpoint, model, prompt, Some(effort_wire(effort)?)).await
+}
+
+fn effort_wire(effort: &ReasoningEffort) -> Result<serde_json::Value, Error> {
+    let wire = match effort {
+        ReasoningEffort::Named(value) => serde_json::json!(value),
+        ReasoningEffort::Toggle(value) => serde_json::json!(value),
+        _ => return Err(Error::InvalidReasoningEffort(PROVIDER)),
+    };
+    Ok(wire)
+}
+
+fn request<'a>(model: &'a str, prompt: &'a str, wire: Option<serde_json::Value>) -> Request<'a> {
+    Request {
+        think: wire,
+        model,
+        stream: true,
+        messages: [Message {
+            role: "user",
+            content: prompt,
+        }],
+    }
+}
+
+async fn stream_chat_inner(
+    http: &reqwest::Client,
+    endpoint: &str,
+    model: &str,
+    prompt: &str,
+    wire: Option<serde_json::Value>,
+) -> Result<EventStream, Error> {
     let response = http
         .post(endpoint)
-        .json(&Request {
-            model,
-            stream: true,
-            messages: [Message {
-                role: "user",
-                content: prompt,
-            }],
-        })
+        .json(&request(model, prompt, wire))
         .send()
         .await
         .map_err(|_| Error::RequestFailed(PROVIDER))?;
@@ -385,5 +424,76 @@ mod model_tests {
         let bad =
             serde_json::from_str(r#"{"thinking":{"values":[true],"default":false}}"#).unwrap();
         assert_eq!(profile(bad), Err(Error::RequestFailed(PROVIDER)));
+    }
+}
+
+#[cfg(test)]
+mod effort_wire_tests {
+    use super::*;
+    use inference_keel_test_support::assert_optional_json_field;
+    use serde_json::json;
+    #[test]
+    fn selected_effort_uses_native_wire_shape() {
+        let actual = effort_wire(&ReasoningEffort::Named("high".into())).unwrap();
+        assert_eq!(actual, json!("high"));
+        assert_optional_json_field("think", actual, |wire| request("fixture", "prompt", wire));
+        assert_eq!(
+            effort_wire(&ReasoningEffort::Toggle(false)).unwrap(),
+            json!(false)
+        );
+    }
+}
+
+#[cfg(test)]
+mod effort_http_tests {
+    use super::*;
+    use inference_keel_test_support::{Exchange, run};
+    use serde_json::json;
+    fn model_metadata(body: &'static str) -> Exchange<'static> {
+        Exchange::new("POST /api/show HTTP/1.1", "application/json", body)
+            .json_fields(json!({"model":"gpt-local:latest"}))
+    }
+    async fn selected(client: &reqwest::Client, base: &str) -> Result<EventStream, Error> {
+        stream_chat_with_effort(
+            client,
+            &format!("{base}/api/chat"),
+            "gpt-local:latest",
+            "prompt",
+            &ReasoningEffort::Toggle(false),
+            &format!("{base}/api/show"),
+        )
+        .await
+    }
+    #[tokio::test]
+    async fn explicit_effort_reaches_native_http_request_and_streams() {
+        let metadata = model_metadata(r#"{"thinking":{"values":[false,"high"],"default":"high"}}"#);
+        let exchange = Exchange::new(
+            "POST /api/chat HTTP/1.1",
+            "application/x-ndjson",
+            r#"{"message":{"content":"fixture"},"done":true}
+"#,
+        )
+        .json_fields(json!({"think":false}));
+        let events = run(vec![metadata, exchange], |client, base| async move {
+            selected(&client, &base)
+                .await
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await
+        })
+        .await;
+        assert_eq!(events, [Ok(StreamEvent::TextDelta("fixture".into()))]);
+    }
+    #[tokio::test]
+    async fn metadata_rejects_invalid_effort_before_generation() {
+        let metadata = model_metadata(r#"{"thinking":{"values":["high"],"default":"high"}}"#);
+        let result = run(vec![metadata], |client, base| async move {
+            selected(&client, &base).await
+        })
+        .await;
+        assert!(matches!(
+            result,
+            Err(Error::InvalidReasoningEffort(PROVIDER))
+        ));
     }
 }

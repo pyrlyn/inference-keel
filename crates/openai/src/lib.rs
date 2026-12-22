@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
 use futures_util::{Stream, StreamExt, stream};
-use inference_keel_core::{Error, EventStream, Provider, StreamEvent, TokenUsage};
+use inference_keel_core::{Error, EventStream, Provider, ReasoningEffort, StreamEvent, TokenUsage};
 use serde::{Deserialize, Serialize};
 
 const PROVIDER: Provider = Provider::OpenAi;
 
 #[derive(Serialize)]
 struct Request<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<serde_json::Value>,
     model: &'a str,
     input: &'a str,
     stream: bool,
@@ -40,6 +42,48 @@ pub async fn stream_chat(
     model: &str,
     prompt: &str,
 ) -> Result<EventStream, Error> {
+    stream_chat_inner(http, endpoint, api_key, model, prompt, None).await
+}
+
+pub async fn stream_chat_with_effort(
+    http: &reqwest::Client,
+    endpoint: &str,
+    api_key: &str,
+    model: &str,
+    prompt: &str,
+    effort: &ReasoningEffort,
+) -> Result<EventStream, Error> {
+    let profile = reasoning_efforts(model);
+    inference_keel_core::validate_reasoning_effort(PROVIDER, profile.as_ref(), effort)?;
+    stream_chat_inner(
+        http,
+        endpoint,
+        api_key,
+        model,
+        prompt,
+        Some(inference_keel_http::named_effort_json(PROVIDER, effort)?),
+    )
+    .await
+}
+
+fn request<'a>(model: &'a str, prompt: &'a str, wire: Option<serde_json::Value>) -> Request<'a> {
+    Request {
+        reasoning: wire,
+        model,
+        input: prompt,
+        stream: true,
+        store: false,
+    }
+}
+
+async fn stream_chat_inner(
+    http: &reqwest::Client,
+    endpoint: &str,
+    api_key: &str,
+    model: &str,
+    prompt: &str,
+    wire: Option<serde_json::Value>,
+) -> Result<EventStream, Error> {
     if api_key.trim().is_empty() {
         return Err(Error::RequestFailed(PROVIDER));
     }
@@ -47,12 +91,7 @@ pub async fn stream_chat(
         .post(endpoint)
         .bearer_auth(api_key)
         .header(reqwest::header::ACCEPT, "text/event-stream")
-        .json(&Request {
-            model,
-            input: prompt,
-            stream: true,
-            store: false,
-        })
+        .json(&request(model, prompt, wire))
         .send()
         .await
         .map_err(|_| Error::RequestFailed(PROVIDER))?;
@@ -201,6 +240,7 @@ mod tests {
     fn native_responses_request_enables_stream_but_not_response_storage() {
         assert_eq!(
             serde_json::to_value(Request {
+                reasoning: None,
                 model: "test-model",
                 input: "synthetic prompt",
                 stream: true,
@@ -217,3 +257,63 @@ pub use models::list_models;
 
 mod effort;
 pub use effort::reasoning_efforts;
+
+#[cfg(test)]
+mod effort_wire_tests {
+    use super::*;
+    use inference_keel_test_support::assert_optional_json_field;
+    use serde_json::json;
+    #[test]
+    fn selected_effort_uses_native_wire_shape() {
+        let actual = inference_keel_http::named_effort_json(
+            PROVIDER,
+            &ReasoningEffort::Named("high".into()),
+        )
+        .unwrap();
+        assert_eq!(actual, json!({"effort":"high"}));
+        assert_optional_json_field("reasoning", actual, |wire| {
+            request("fixture", "prompt", wire)
+        });
+        assert_eq!(
+            inference_keel_http::named_effort_json(PROVIDER, &ReasoningEffort::Toggle(false)),
+            Err(Error::InvalidReasoningEffort(PROVIDER))
+        );
+    }
+}
+
+#[cfg(test)]
+mod effort_http_tests {
+    use super::*;
+    use inference_keel_test_support::{Exchange, run};
+    use serde_json::json;
+    #[tokio::test]
+    async fn explicit_effort_reaches_native_http_request_and_streams() {
+        let exchange = Exchange::new(
+            "POST /v1/responses HTTP/1.1",
+            "text/event-stream",
+            r#"data: {"type":"response.output_text.delta","delta":"fixture"}
+
+data: {"type":"response.completed","response":{"status":"completed"}}
+
+"#,
+        )
+        .header("authorization", "Bearer synthetic-key")
+        .json_fields(json!({"reasoning":{"effort":"high"}}));
+        let events = run(vec![exchange], |client, base| async move {
+            stream_chat_with_effort(
+                &client,
+                &format!("{base}/v1/responses"),
+                "synthetic-key",
+                "gpt-6.3-astra",
+                "prompt",
+                &ReasoningEffort::Named("high".into()),
+            )
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await
+        })
+        .await;
+        assert_eq!(events, [Ok(StreamEvent::TextDelta("fixture".into()))]);
+    }
+}

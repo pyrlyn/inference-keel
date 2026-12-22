@@ -21,6 +21,7 @@ pub enum Capability {
     TextStreaming,
     ModelDiscovery,
     ReasoningEffortDiscovery,
+    ReasoningEffort,
     ToolCalls,
     StructuredOutput,
     ResponseUsage,
@@ -38,6 +39,7 @@ pub enum Error {
         provider: Provider,
         capability: Capability,
     },
+    InvalidReasoningEffort(Provider),
     InvalidReportRange,
     InvalidReportCursor,
     MissingAdminCredential(Provider),
@@ -56,6 +58,9 @@ impl fmt::Display for Error {
                 capability,
             } => {
                 write!(f, "{capability:?} is not implemented for {provider:?}")
+            }
+            Self::InvalidReasoningEffort(p) => {
+                write!(f, "unsupported reasoning effort value for {p:?}")
             }
             Self::InvalidReportRange => f.write_str("report must cover 1–31 complete UTC days"),
             Self::InvalidReportCursor => f.write_str("invalid report page cursor"),
@@ -118,3 +123,59 @@ pub type TextStream = Pin<Box<dyn Stream<Item = Result<String, Error>> + Send>>;
 
 mod account;
 pub use account::*;
+
+/// Validate a selected value against an exact model's advertised profile.
+pub fn validate_reasoning_effort(
+    provider: Provider,
+    profile: Option<&ReasoningEfforts>,
+    selected: &ReasoningEffort,
+) -> Result<(), Error> {
+    let profile = profile
+        .filter(|p| !p.values.is_empty())
+        .ok_or(Error::Unsupported {
+            provider,
+            capability: Capability::ReasoningEffort,
+        })?;
+    if profile.values.contains(selected) {
+        Ok(())
+    } else {
+        Err(Error::InvalidReasoningEffort(provider))
+    }
+}
+
+#[cfg(test)]
+mod effort_tests {
+    use super::*;
+
+    #[test]
+    fn missing_empty_invalid_and_exact_profiles_are_distinct() {
+        let provider = Provider::Ollama;
+        let selected = ReasoningEffort::Toggle(false);
+        let expected = Err(Error::Unsupported {
+            provider,
+            capability: Capability::ReasoningEffort,
+        });
+        assert_eq!(
+            validate_reasoning_effort(provider, None, &selected),
+            expected
+        );
+        let mut profile = ReasoningEfforts {
+            values: vec![],
+            default: None,
+        };
+        assert_eq!(
+            validate_reasoning_effort(provider, Some(&profile), &selected),
+            expected
+        );
+        profile.values.push(ReasoningEffort::Named("false".into()));
+        assert_eq!(
+            validate_reasoning_effort(provider, Some(&profile), &selected),
+            Err(Error::InvalidReasoningEffort(provider))
+        );
+        profile.values.push(selected.clone());
+        assert_eq!(
+            validate_reasoning_effort(provider, Some(&profile), &selected),
+            Ok(())
+        );
+    }
+}
