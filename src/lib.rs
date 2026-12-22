@@ -91,7 +91,10 @@ impl Client {
         if matches!(capability, Capability::ToolCalls | Capability::ToolResults) {
             return (provider == Provider::OpenAi && cfg!(feature = "openai"))
                 || (provider == Provider::Anthropic && cfg!(feature = "anthropic"))
-                || (provider == Provider::Gemini && cfg!(feature = "gemini"));
+                || (provider == Provider::Gemini && cfg!(feature = "gemini"))
+                || (provider == Provider::Ollama
+                    && capability == Capability::ToolCalls
+                    && cfg!(feature = "ollama"));
         }
         let enabled = (provider == Provider::Ollama && cfg!(feature = "ollama"))
             || (provider == Provider::OpenAi && cfg!(feature = "openai"))
@@ -329,7 +332,7 @@ impl Client {
         })))
     }
 
-    /// Propose function calls without executing them. The key is supplied explicitly.
+    /// Propose function calls without executing them. Cloud keys are explicit; local Ollama never receives one.
     pub async fn stream_with_tools(
         &self,
         provider: Provider,
@@ -368,6 +371,15 @@ impl Client {
                     &self.cloud,
                     "https://generativelanguage.googleapis.com/v1beta",
                     api_key,
+                    request,
+                )
+                .await
+            }
+            #[cfg(feature = "ollama")]
+            Provider::Ollama => {
+                inference_keel_ollama::stream_with_tools(
+                    &self.ollama,
+                    "http://127.0.0.1:11434/api/chat",
                     request,
                 )
                 .await
@@ -706,7 +718,7 @@ mod tests {
                 client.supports(provider, Capability::ToolCalls),
                 matches!(
                     provider,
-                    Provider::OpenAi | Provider::Anthropic | Provider::Gemini
+                    Provider::OpenAi | Provider::Anthropic | Provider::Gemini | Provider::Ollama
                 ) && enabled
             );
             for capability in [Capability::StructuredOutput, Capability::OAuthSignIn] {
@@ -740,7 +752,10 @@ mod tests {
             for capability in [Capability::ToolCalls, Capability::ToolResults] {
                 let enabled = (provider == Provider::OpenAi && cfg!(feature = "openai"))
                     || (provider == Provider::Anthropic && cfg!(feature = "anthropic"))
-                    || (provider == Provider::Gemini && cfg!(feature = "gemini"));
+                    || (provider == Provider::Gemini && cfg!(feature = "gemini"))
+                    || (provider == Provider::Ollama
+                        && capability == Capability::ToolCalls
+                        && cfg!(feature = "ollama"));
                 assert_eq!(client.supports(provider, capability), enabled);
                 let expected = if enabled {
                     Error::InvalidToolDefinition

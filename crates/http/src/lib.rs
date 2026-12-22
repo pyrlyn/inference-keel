@@ -8,6 +8,7 @@ use tokio_util::{
     io::StreamReader,
 };
 
+pub mod complete_calls;
 pub mod conversation;
 
 const MAX_EVENT_BYTES: usize = 1024 * 1024;
