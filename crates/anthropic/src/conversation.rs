@@ -70,6 +70,7 @@ impl Protocol for MessagesProtocol {
         http: &reqwest::Client,
         endpoint: &str,
         api_key: &str,
+        _model: &str,
     ) -> Result<reqwest::RequestBuilder, Error> {
         let mut key = reqwest::header::HeaderValue::from_str(api_key)
             .ok()

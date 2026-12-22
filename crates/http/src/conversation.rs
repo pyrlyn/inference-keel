@@ -63,6 +63,10 @@ pub fn ordered_results<'a>(
 pub trait Protocol {
     fn definitions(tools: &[inference_keel_core::FunctionTool]) -> Result<Vec<Value>, Error>;
 
+    fn initial_history(prompt: &str) -> Vec<Value> {
+        vec![serde_json::json!({"role":"user","content":prompt})]
+    }
+
     fn append_results(history: &mut Vec<Value>, results: &[&FunctionResult]);
 
     const PROVIDER: inference_keel_core::Provider;
@@ -73,6 +77,7 @@ pub trait Protocol {
         http: &reqwest::Client,
         endpoint: &str,
         api_key: &str,
+        model: &str,
     ) -> Result<reqwest::RequestBuilder, Error>;
 
     fn apply_response(
@@ -101,7 +106,7 @@ impl<P: Protocol> Conversation<P> {
     ) -> Result<Self, Error> {
         validate_input(input)?;
         let tools = P::definitions(input.tools)?;
-        let history = vec![serde_json::json!({"role":"user","content":input.prompt})];
+        let history = P::initial_history(input.prompt);
         let (history, turn) =
             send_turn::<P>(http, endpoint, api_key, input.model, &tools, history).await?;
         Ok(Self {
@@ -143,7 +148,7 @@ async fn send_turn<P: Protocol>(
     tools: &[Value],
     mut history: Vec<Value>,
 ) -> Result<(Vec<Value>, ToolTurn), Error> {
-    let request = P::authenticated_request(http, endpoint, api_key)?
+    let request = P::authenticated_request(http, endpoint, api_key, model)?
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(P::body(model, tools, &history)?);
     let bytes = super::report_bytes(request, P::PROVIDER).await?;

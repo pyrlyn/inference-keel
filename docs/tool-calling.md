@@ -3,7 +3,7 @@
 With the `openai`, `anthropic` or `gemini` feature, `Capability::ToolCalls`
 reports an implemented provider adapter, not a guarantee that a specific
 model or account supports tools. All other adapters return
-`Error::Unsupported`. OpenAI and Anthropic both support `Capability::ToolResults`.
+`Error::Unsupported`. OpenAI, Anthropic and Gemini support `Capability::ToolResults`.
 
 ## OpenAI Responses
 
@@ -101,11 +101,18 @@ A supplied function-call ID is preserved. For a missing ID, both public ID
 fields contain a distinct stream-local handle (`gemini-local-N`), not a
 provider ID; duplicates/collisions are rejected. These handles must never be
 sent to the provider as wire IDs. Limits are 128 calls, 1 MiB per argument
-object and 4 MiB aggregate arguments. Result submission is **not** implemented
-for Gemini yet: `Capability::ToolResults` remains unsupported. The streaming
-proposal API is not a replay mechanism; a future continuation must preserve
-the original ordered model parts and any opaque thought signatures exactly,
-and echo actual wire IDs only when provided.
+object and 4 MiB aggregate arguments. The streaming proposal API is not a replay mechanism. For completed turns,
+`start_tool_conversation` uses native `generateContent` and retains ordered
+model parts and opaque thought signatures privately. `submit_tool_results`
+returns explicit string results as JSON objects `{"output":"..."}` inside
+ordered `functionResponse` parts with the original function name. The actual
+wire ID is echoed only when present; omitted IDs receive unique conversation-
+local handles keyed by turn and part index, never sent on the wire. Provider
+IDs in the reserved local namespace and reused wire IDs are rejected.
+Only successful STOP, single model candidate, native text and function calls
+are supported; malformed signatures and unsupported part types fail closed.
+Explicit retry retains the old conversation on failure; no auto-execution,
+credential storage or paid API test.
 
 Official sources:
 - [GenerateContent and candidate terminal reasons](https://aistudio.google.com/api-reference/generate-content)

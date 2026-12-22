@@ -70,6 +70,7 @@ impl Protocol for ResponsesProtocol {
         http: &reqwest::Client,
         endpoint: &str,
         api_key: &str,
+        _model: &str,
     ) -> Result<reqwest::RequestBuilder, Error> {
         if api_key.trim().is_empty() {
             return Err(FAILED);

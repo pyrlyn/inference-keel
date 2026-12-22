@@ -23,6 +23,8 @@ enum ConversationAdapter {
     OpenAi(inference_keel_openai::conversation::Conversation),
     #[cfg(feature = "anthropic")]
     Anthropic(inference_keel_anthropic::conversation::Conversation),
+    #[cfg(feature = "gemini")]
+    Gemini(inference_keel_gemini::conversation::Conversation),
 }
 
 impl ToolConversation {
@@ -32,6 +34,8 @@ impl ToolConversation {
             ConversationAdapter::OpenAi(ref conversation) => conversation.turn(),
             #[cfg(feature = "anthropic")]
             ConversationAdapter::Anthropic(ref conversation) => conversation.turn(),
+            #[cfg(feature = "gemini")]
+            ConversationAdapter::Gemini(ref conversation) => conversation.turn(),
         }
     }
 }
@@ -87,9 +91,7 @@ impl Client {
         if matches!(capability, Capability::ToolCalls | Capability::ToolResults) {
             return (provider == Provider::OpenAi && cfg!(feature = "openai"))
                 || (provider == Provider::Anthropic && cfg!(feature = "anthropic"))
-                || (capability == Capability::ToolCalls
-                    && provider == Provider::Gemini
-                    && cfg!(feature = "gemini"));
+                || (provider == Provider::Gemini && cfg!(feature = "gemini"));
         }
         let enabled = (provider == Provider::Ollama && cfg!(feature = "ollama"))
             || (provider == Provider::OpenAi && cfg!(feature = "openai"))
@@ -386,7 +388,7 @@ impl Client {
     ) -> Result<ToolConversation, Error> {
         self.require(provider, Capability::ToolResults)?;
         validate_model(request.model)?;
-        #[cfg(any(feature = "openai", feature = "anthropic"))]
+        #[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
         {
             let inner = match provider {
                 #[cfg(feature = "openai")]
@@ -409,6 +411,16 @@ impl Client {
                     )
                     .await?,
                 ),
+                #[cfg(feature = "gemini")]
+                Provider::Gemini => ConversationAdapter::Gemini(
+                    inference_keel_gemini::conversation::Conversation::start(
+                        &self.cloud,
+                        "https://generativelanguage.googleapis.com/v1beta",
+                        api_key,
+                        request,
+                    )
+                    .await?,
+                ),
                 _ => {
                     return Err(Error::Unsupported {
                         provider,
@@ -418,7 +430,7 @@ impl Client {
             };
             Ok(ToolConversation { inner })
         }
-        #[cfg(not(any(feature = "openai", feature = "anthropic")))]
+        #[cfg(not(any(feature = "openai", feature = "anthropic", feature = "gemini")))]
         Err(Error::Unsupported {
             provider,
             capability: Capability::ToolResults,
@@ -455,7 +467,18 @@ impl Client {
                     )
                     .await
             }
-            #[cfg(not(any(feature = "openai", feature = "anthropic")))]
+            #[cfg(feature = "gemini")]
+            ConversationAdapter::Gemini(conversation) => {
+                conversation
+                    .submit(
+                        &self.cloud,
+                        "https://generativelanguage.googleapis.com/v1beta",
+                        api_key,
+                        results,
+                    )
+                    .await
+            }
+            #[cfg(not(any(feature = "openai", feature = "anthropic", feature = "gemini")))]
             _ => unreachable!("there is no enabled tool conversation adapter"),
         }
     }
@@ -717,9 +740,7 @@ mod tests {
             for capability in [Capability::ToolCalls, Capability::ToolResults] {
                 let enabled = (provider == Provider::OpenAi && cfg!(feature = "openai"))
                     || (provider == Provider::Anthropic && cfg!(feature = "anthropic"))
-                    || (capability == Capability::ToolCalls
-                        && provider == Provider::Gemini
-                        && cfg!(feature = "gemini"));
+                    || (provider == Provider::Gemini && cfg!(feature = "gemini"));
                 assert_eq!(client.supports(provider, capability), enabled);
                 let expected = if enabled {
                     Error::InvalidToolDefinition
