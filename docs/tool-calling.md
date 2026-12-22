@@ -1,6 +1,6 @@
 # Function-call proposals and continuation
 
-With either the `openai` or `anthropic` feature, `Capability::ToolCalls`
+With the `openai`, `anthropic` or `gemini` feature, `Capability::ToolCalls`
 reports an implemented provider adapter, not a guarantee that a specific
 model or account supports tools. All other adapters return
 `Error::Unsupported`. OpenAI and Anthropic both support `Capability::ToolResults`.
@@ -83,6 +83,33 @@ Official sources:
 Loopback fixtures verify native headers and request JSON, interleaved
 fragmentation, Unicode, text and token counters, duplicate/mismatched IDs
 or indices, malformed arguments, and absent/unsuccessful terminal events.
+
+## Gemini GenerateContent
+
+The `gemini` feature supports `stream_with_tools(Provider::Gemini, ...)`
+using the explicitly supplied API key and native `streamGenerateContent`
+SSE protocol. Function declarations use `parametersJsonSchema`; set
+`strict: false` because this API does not expose an equivalent strict flag.
+Only complete function-call parts with object arguments are supported; no
+special argument-delta protocol is requested. Optional omitted arguments
+are an empty object. Calls are buffered in response order until a successful
+`STOP` and stream EOF; failed, malformed, truncated or ambiguous calls never
+become proposals. Normal text remains incremental, internal thoughts are
+not exposed, and final reported token counts retain their existing meaning.
+
+A supplied function-call ID is preserved. For a missing ID, both public ID
+fields contain a distinct stream-local handle (`gemini-local-N`), not a
+provider ID; duplicates/collisions are rejected. These handles must never be
+sent to the provider as wire IDs. Limits are 128 calls, 1 MiB per argument
+object and 4 MiB aggregate arguments. Result submission is **not** implemented
+for Gemini yet: `Capability::ToolResults` remains unsupported. The streaming
+proposal API is not a replay mechanism; a future continuation must preserve
+the original ordered model parts and any opaque thought signatures exactly,
+and echo actual wire IDs only when provided.
+
+Official sources:
+- [GenerateContent and candidate terminal reasons](https://aistudio.google.com/api-reference/generate-content)
+- [Content parts, FunctionCall, FunctionResponse and function declarations](https://aistudio.google.com/api-reference/caching)
 
 ## Explicit result continuation
 

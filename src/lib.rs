@@ -86,7 +86,10 @@ impl Client {
         }
         if matches!(capability, Capability::ToolCalls | Capability::ToolResults) {
             return (provider == Provider::OpenAi && cfg!(feature = "openai"))
-                || (provider == Provider::Anthropic && cfg!(feature = "anthropic"));
+                || (provider == Provider::Anthropic && cfg!(feature = "anthropic"))
+                || (capability == Capability::ToolCalls
+                    && provider == Provider::Gemini
+                    && cfg!(feature = "gemini"));
         }
         let enabled = (provider == Provider::Ollama && cfg!(feature = "ollama"))
             || (provider == Provider::OpenAi && cfg!(feature = "openai"))
@@ -352,6 +355,16 @@ impl Client {
                 inference_keel_anthropic::stream_with_tools(
                     &self.cloud,
                     "https://api.anthropic.com/v1/messages",
+                    api_key,
+                    request,
+                )
+                .await
+            }
+            #[cfg(feature = "gemini")]
+            Provider::Gemini => {
+                inference_keel_gemini::stream_with_tools(
+                    &self.cloud,
+                    "https://generativelanguage.googleapis.com/v1beta",
                     api_key,
                     request,
                 )
@@ -668,7 +681,10 @@ mod tests {
             assert_eq!(client.supports(provider, Capability::AccountCost), reports);
             assert_eq!(
                 client.supports(provider, Capability::ToolCalls),
-                matches!(provider, Provider::OpenAi | Provider::Anthropic) && enabled
+                matches!(
+                    provider,
+                    Provider::OpenAi | Provider::Anthropic | Provider::Gemini
+                ) && enabled
             );
             for capability in [Capability::StructuredOutput, Capability::OAuthSignIn] {
                 assert!(!client.supports(provider, capability));
@@ -700,7 +716,10 @@ mod tests {
         ] {
             for capability in [Capability::ToolCalls, Capability::ToolResults] {
                 let enabled = (provider == Provider::OpenAi && cfg!(feature = "openai"))
-                    || (provider == Provider::Anthropic && cfg!(feature = "anthropic"));
+                    || (provider == Provider::Anthropic && cfg!(feature = "anthropic"))
+                    || (capability == Capability::ToolCalls
+                        && provider == Provider::Gemini
+                        && cfg!(feature = "gemini"));
                 assert_eq!(client.supports(provider, capability), enabled);
                 let expected = if enabled {
                     Error::InvalidToolDefinition
