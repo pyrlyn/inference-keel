@@ -65,7 +65,9 @@ and shapes.
 
 The SDK accumulates `input_json_delta.partial_json` by content-block index,
 verifies that each tool was declared and that each call ID is unique, and
-checks the final object when its block closes. A proposal is emitted only
+checks the final object when its block closes. A tool without arguments may
+stream no argument text, or only empty fragments; its call carries `{}`, the
+`input` of its `content_block_start`. A proposal is emitted only
 after all blocks close and `message_stop` arrives with stop reason `tool_use`.
 A closed block followed by a failed, refused, truncated or otherwise
 unsuccessful response never releases any tool calls. A tool-enabled response

@@ -104,11 +104,17 @@ impl Blocks {
         if pending.closed {
             return Err(FAILED);
         }
-        if let Content::Tool(call) = &pending.content
-            && !serde_json::from_str::<Value>(&call.arguments_json)
+        if let Content::Tool(call) = &mut pending.content {
+            // A tool without arguments streams no JSON text at all, or only empty
+            // `partial_json` fragments; its `content_block_start` already carried
+            // `input: {}`, which `start` requires.
+            if call.arguments_json.trim().is_empty() {
+                call.arguments_json = "{}".to_owned();
+            } else if !serde_json::from_str::<Value>(&call.arguments_json)
                 .is_ok_and(|value| value.is_object())
-        {
-            return Err(FAILED);
+            {
+                return Err(FAILED);
+            }
         }
         pending.closed = true;
         Ok(())
@@ -251,7 +257,6 @@ mod tests {
             vec![start(0, "tool_a"), delta(0, "{}")],
             vec![start(0, "tool_a"), delta(0, "{"), close(0)],
             vec![start(0, "tool_a"), delta(0, "[]"), close(0)],
-            vec![start(0, "tool_a"), close(0)],
             vec![start(0, "tool_a"), start(0, "tool_b")],
             vec![start(0, "tool_a"), start(1, "tool_a")],
             vec![start(0, "tool_a"), delta(1, "{}")],
@@ -267,6 +272,32 @@ mod tests {
         ] {
             events.extend(terminal("tool_use"));
             assert_eq!(fixture(events).await, [Err(FAILED)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_without_arguments_is_proposed_with_an_empty_object() {
+        for body in [
+            vec![start(0, "tool_a"), close(0)],
+            vec![start(0, "tool_a"), delta(0, ""), close(0)],
+        ] {
+            let mut events = body;
+            events.extend(terminal("tool_use"));
+            assert_eq!(
+                fixture(events).await,
+                [
+                    Ok(StreamEvent::ToolCall(FunctionCall {
+                        call_id: "tool_a".into(),
+                        item_id: "tool_a".into(),
+                        name: "find".into(),
+                        arguments_json: "{}".into(),
+                    })),
+                    Ok(StreamEvent::Usage(TokenUsage {
+                        input_tokens: Some(7),
+                        output_tokens: Some(4)
+                    }))
+                ]
+            );
         }
     }
 
