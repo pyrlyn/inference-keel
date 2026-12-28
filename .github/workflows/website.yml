@@ -1,6 +1,14 @@
-name: Website build
+name: Website
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - "website/**"
+      - "docs/**"
+      - "README.md"
+      - ".github/workflows/website.yml"
   pull_request:
     paths:
       - "website/**"
@@ -13,14 +21,11 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - name: Build static site
-        run: node website/build.mjs
-      - name: Verify output
-        run: test -f website/dist/index.html && test -f website/dist/docs/index.html
+  website:
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+      pull-requests: write
+    uses: pyrlyn/ci/.github/workflows/website.yml@c6817e4a5f30443c31cdaeedc6411803959a1a04
+    secrets: inherit
