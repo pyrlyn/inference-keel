@@ -32,6 +32,12 @@ function escapeHtml(s) {
     .replace(/"/g, "&quot;");
 }
 
+function lowerProject(text, project) {
+  if (!project) return String(text);
+  const esc = project.replace(/[.*+?^${}()|[\]\\]/g, "\\function slugify(s) {");
+  return String(text).replace(new RegExp("(?<![\\w-])" + esc + "(?![\\w-])", "gi"), project.toLowerCase());
+}
+
 function slugify(s) {
   return String(s)
     .toLowerCase()
@@ -264,7 +270,8 @@ function renderMarkdown(md, ctx) {
       }
       i++;
       const cls = lang ? ` class="language-${escapeHtml(lang)}"` : "";
-      out.push(`<pre><code${cls}>${escapeHtml(code.join("\n"))}</code></pre>`);
+      const label = lang ? `<span class="code__lang">${escapeHtml(lang)}</span>` : "";
+      out.push(`<div class="code">${label}<pre><code${cls}>${escapeHtml(code.join("\n"))}</code></pre></div>`);
       continue;
     }
 
@@ -275,9 +282,9 @@ function renderMarkdown(md, ctx) {
       const rawText = hm[2].replace(/\s+#+\s*$/, "");
       const id = slugify(stripInlineMd(rawText));
       if (level === 2 || level === 3) {
-        headings.push({ level, id, text: stripInlineMd(rawText) });
+        headings.push({ level, id, text: lowerProject(stripInlineMd(rawText), ctx.project) });
       }
-      out.push(`<h${level} id="${id}">${renderInline(rawText, ctx)}</h${level}>`);
+      out.push(`<h${level} id="${id}">${renderInline(lowerProject(rawText, ctx.project), ctx)}</h${level}>`);
       i++;
       continue;
     }
@@ -368,12 +375,12 @@ function renderMarkdown(md, ctx) {
 }
 
 function getRepoMeta() {
-  let repoName = path.basename(REPO_DIR);
+  let repoName = path.basename(REPO_DIR).toLowerCase();
   const gitCfg = path.join(REPO_DIR, ".git", "config");
   if (fs.existsSync(gitCfg)) {
     const cfg = fs.readFileSync(gitCfg, "utf8");
     const m = cfg.match(/github\.com[:/]pyrlyn\/([^\s/.]+)/i);
-    if (m) repoName = m[1];
+    if (m) repoName = m[1].toLowerCase();
   }
 
   let siteMeta = {};
@@ -388,7 +395,7 @@ function getRepoMeta() {
     readmeText = fs.readFileSync(readmePath, "utf8");
   }
 
-  const title = siteMeta.title || repoName;
+  const title = String(siteMeta.title || repoName).toLowerCase();
   const tagline = siteMeta.tagline || firstParagraph(readmeText) || `Open-source project in the Pyrlyn organization.`;
   const install = siteMeta.install || `git clone https://github.com/pyrlyn/${repoName}.git`;
   const status = siteMeta.status || "Open source · Pyrlyn";
@@ -492,7 +499,7 @@ function build() {
     const baseName = path.basename(entry.rel, ".md");
     const slug = noteSlug(entry.rel);
     const group = entry.rel.includes("/") ? entry.rel.split("/")[0] : "Vault";
-    const title = data.title || firstHeading(body) || baseName;
+    const title = lowerProject(data.title || firstHeading(body) || baseName, meta.repoName);
     const excerpt = data.description || firstParagraph(body) || `Documentation note ${entry.rel}.`;
     const tags = Array.isArray(data.tags) ? data.tags : (data.tags ? [data.tags] : []);
     const aliases = Array.isArray(data.aliases) ? data.aliases : (data.aliases ? [data.aliases] : []);
@@ -543,6 +550,7 @@ function build() {
       currentDir,
       noteRel: n.rel,
       repoUrl: meta.repoUrl,
+      project: meta.repoName,
       resolveNote,
       resolveAsset,
       onLink: (targetSlug) => {
@@ -561,18 +569,18 @@ function build() {
     groups.get(n.group).push(n);
   }
 
-  function renderSidebar(currentSlug, currentDir) {
-    let html = `<input class="docs-search" type="search" placeholder="Filter notes (⌘K)…" data-nav-filter aria-label="Filter documentation notes">`;
-    for (const [gName, items] of groups.entries()) {
-      html += `<div class="docs-group"><div class="docs-group__title">${escapeHtml(gName)}</div><ul class="docs-nav">`;
-      for (const item of items) {
-        const href = relHref(currentDir, `docs/${item.slug}.html`);
-        const cur = item.slug === currentSlug ? ' aria-current="page"' : "";
-        html += `<li data-nav-item="${escapeHtml(item.title + " " + item.rel)}"><a href="${escapeHtml(href)}"${cur}>${escapeHtml(item.title)}</a></li>`;
-      }
-      html += `</ul></div>`;
+  function renderDocsBar(currentSlug, currentDir) {
+    let links = "";
+    for (const item of notes) {
+      const href = relHref(currentDir, `docs/${item.slug}.html`);
+      const cur = item.slug === currentSlug ? ' aria-current="page"' : "";
+      links += `<a href="${escapeHtml(href)}"${cur} data-nav-item="${escapeHtml(item.title + " " + item.rel)}">${escapeHtml(item.title)}</a>`;
     }
-    return html;
+    return `<nav class="docs-bar" aria-label="Documentation">
+      <a class="docs-bar__brand" href="${escapeHtml(relHref(currentDir, "docs/index.html"))}"><span class="docs-bar__mark">${escapeHtml(meta.repoName.slice(0, 2))}</span><span>${escapeHtml(meta.repoName)} docs</span></a>
+      <div class="docs-bar__links">${links}</div>
+      <input class="docs-bar__filter" type="search" placeholder="Filter (⌘K)" data-nav-filter aria-label="Filter documentation notes">
+    </nav>`;
   }
 
   // Emit each doc page
@@ -606,11 +614,12 @@ function build() {
       ? `<div class="pills" style="margin-bottom:14px;">${n.tags.map((t) => `<span class="tag">#${escapeHtml(t)}</span>`).join("")}</div>`
       : "";
 
+    const kicker = `${escapeHtml(meta.repoName)} docs <span>/</span> ${escapeHtml(n.rel)}`;
     const docBody = `
-      <div class="docs-shell">
-        <aside class="docs-side" aria-label="Documentation navigation">${renderSidebar(n.slug, currentDir)}</aside>
-        <article class="docs-main prose">
-          <div class="breadcrumb"><a href="${rootPrefix}index.html">${escapeHtml(meta.repoName)}</a><span>/</span><a href="${rootPrefix}docs/index.html">docs</a><span>/</span><span>${escapeHtml(n.rel)}</span></div>
+      ${renderDocsBar(n.slug, currentDir)}
+      <div class="docs-shell docs-shell--landing">
+        <article class="docs-article prose">
+          <div class="docs-kicker">${kicker}</div>
           ${tagsHtml}
           ${html}
           ${pagerHtml}
