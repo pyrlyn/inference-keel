@@ -1,0 +1,31 @@
+name: Website
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "website/**"
+      - "docs/**"
+      - "README.md"
+      - ".github/workflows/website.yml"
+  pull_request:
+    paths:
+      - "website/**"
+      - "docs/**"
+      - "README.md"
+      - ".github/workflows/website.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  website:
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+      pull-requests: write
+    uses: pyrlyn/ci/.github/workflows/website.yml@c6817e4a5f30443c31cdaeedc6411803959a1a04
+    secrets: inherit
