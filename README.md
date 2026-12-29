@@ -1,11 +1,4 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-    <img src="assets/logo.svg" alt="inference-keel logo" width="96" height="96">
-  </picture>
-</p>
-
-# InferenceKeel
+<h1><picture><source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg"><img src="assets/logo.svg" width="32" height="32" align="absmiddle" alt=""></picture> InferenceKeel</h1>
 
 A Rust SDK for direct access to cloud and local models. Start with one adapter:
 no adapters or HTTP stack are linked by default.
