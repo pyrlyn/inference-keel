@@ -1,3 +1,6 @@
+> [!WARNING]
+> **In development.** This project has no stable release yet.
+
 # InferenceKeel
 
 A Rust SDK for direct access to cloud and local models. Start with one adapter:
