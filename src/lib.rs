@@ -10,6 +10,9 @@ pub use inference_keel_core::{
     ToolTurn,
 };
 
+mod config;
+pub use config::ProviderConfig;
+
 use futures_util::StreamExt;
 
 /// Opaque, completed-turn conversation. Raw output items and credentials are
@@ -54,9 +57,36 @@ pub struct Client {
     cloud: reqwest::Client,
     #[cfg(feature = "ollama")]
     ollama: reqwest::Client,
+    providers: Vec<(Provider, ProviderConfig)>,
+}
+
+/// Shows which providers are configured, never a key.
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client")
+            .field("providers", &self.providers)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(any(
+    feature = "openai",
+    feature = "anthropic",
+    feature = "gemini",
+    feature = "ollama-cloud"
+))]
+fn cloud_client(builder: reqwest::ClientBuilder) -> Result<reqwest::Client, Error> {
+    builder
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .read_timeout(std::time::Duration::from_secs(120))
+        .build()
+        .map_err(|_| Error::InitializationFailed)
 }
 
 impl Client {
+    /// Every provider starts at its official endpoint and reads its inference
+    /// key from the environment. Use [`Client::with_provider`] to supply either.
     pub fn new() -> Result<Self, Error> {
         Ok(Self {
             #[cfg(any(
@@ -65,15 +95,70 @@ impl Client {
                 feature = "gemini",
                 feature = "ollama-cloud"
             ))]
-            cloud: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(std::time::Duration::from_secs(10))
-                .read_timeout(std::time::Duration::from_secs(120))
-                .build()
-                .map_err(|_| Error::InitializationFailed)?,
+            cloud: cloud_client(reqwest::Client::builder())?,
             #[cfg(feature = "ollama")]
             ollama: inference_keel_ollama::client()?,
+            providers: Vec::new(),
         })
+    }
+
+    /// Replaces one provider's key and endpoint, the environment included.
+    /// The configuration is checked here, so no request is made with an unsafe
+    /// endpoint. Account reports always use the official endpoints.
+    pub fn with_provider(
+        mut self,
+        provider: Provider,
+        config: ProviderConfig,
+    ) -> Result<Self, Error> {
+        self.require(provider, Capability::TextStreaming)?;
+        let config = config.validated(provider)?;
+        self.providers.retain(|(known, _)| *known != provider);
+        self.providers.push((provider, config));
+        Ok(self)
+    }
+
+    #[cfg(any(
+        feature = "openai",
+        feature = "anthropic",
+        feature = "gemini",
+        feature = "ollama"
+    ))]
+    fn configured(&self, provider: Provider) -> Option<&ProviderConfig> {
+        self.providers
+            .iter()
+            .find_map(|(known, config)| (*known == provider).then_some(config))
+    }
+
+    #[cfg(any(
+        feature = "openai",
+        feature = "anthropic",
+        feature = "gemini",
+        feature = "ollama"
+    ))]
+    fn url(&self, provider: Provider, path: &str) -> String {
+        let official = match provider {
+            Provider::OpenAi => "https://api.openai.com/v1",
+            Provider::Anthropic => "https://api.anthropic.com/v1",
+            Provider::Gemini => "https://generativelanguage.googleapis.com/v1beta",
+            _ => "http://127.0.0.1:11434",
+        };
+        let base = self.configured(provider).and_then(ProviderConfig::base);
+        format!("{}{path}", base.unwrap_or(official))
+    }
+
+    #[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
+    fn http(&self, provider: Provider) -> &reqwest::Client {
+        self.configured(provider)
+            .and_then(ProviderConfig::direct_client)
+            .unwrap_or(&self.cloud)
+    }
+
+    #[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
+    fn key(&self, provider: Provider) -> Result<String, Error> {
+        match self.configured(provider) {
+            Some(config) => config.key(provider),
+            None => config::environment_key(provider),
+        }
     }
 
     /// Reports features implemented in this build, not live model, quota or credential status.
@@ -241,33 +326,36 @@ impl Client {
         match provider {
             #[cfg(feature = "ollama")]
             Provider::Ollama => {
-                inference_keel_ollama::list_models(&self.ollama, "http://127.0.0.1:11434/api/tags")
-                    .await
+                inference_keel_ollama::list_models(
+                    &self.ollama,
+                    &self.url(Provider::Ollama, "/api/tags"),
+                )
+                .await
             }
             #[cfg(feature = "openai")]
             Provider::OpenAi => {
                 inference_keel_openai::list_models(
-                    &self.cloud,
-                    "https://api.openai.com/v1/models",
-                    &credential(provider, "OPENAI_API_KEY")?,
+                    self.http(Provider::OpenAi),
+                    &self.url(Provider::OpenAi, "/models"),
+                    &self.key(provider)?,
                 )
                 .await
             }
             #[cfg(feature = "anthropic")]
             Provider::Anthropic => {
                 inference_keel_anthropic::list_models(
-                    &self.cloud,
-                    "https://api.anthropic.com/v1/models",
-                    &credential(provider, "ANTHROPIC_API_KEY")?,
+                    self.http(Provider::Anthropic),
+                    &self.url(Provider::Anthropic, "/models"),
+                    &self.key(provider)?,
                 )
                 .await
             }
             #[cfg(feature = "gemini")]
             Provider::Gemini => {
                 inference_keel_gemini::list_models(
-                    &self.cloud,
-                    "https://generativelanguage.googleapis.com/v1beta",
-                    &credential(provider, "GEMINI_API_KEY")?,
+                    self.http(Provider::Gemini),
+                    &self.url(Provider::Gemini, ""),
+                    &self.key(provider)?,
                 )
                 .await
             }
@@ -291,9 +379,9 @@ impl Client {
             #[cfg(feature = "anthropic")]
             Provider::Anthropic => {
                 inference_keel_anthropic::model_efforts(
-                    &self.cloud,
-                    "https://api.anthropic.com/v1/models",
-                    &credential(provider, "ANTHROPIC_API_KEY")?,
+                    self.http(Provider::Anthropic),
+                    &self.url(Provider::Anthropic, "/models"),
+                    &self.key(provider)?,
                     model,
                 )
                 .await
@@ -306,7 +394,7 @@ impl Client {
             Provider::Ollama => {
                 inference_keel_ollama::reasoning_efforts(
                     &self.ollama,
-                    "http://127.0.0.1:11434/api/show",
+                    &self.url(Provider::Ollama, "/api/show"),
                     model,
                 )
                 .await
@@ -350,8 +438,8 @@ impl Client {
             #[cfg(feature = "openai")]
             Provider::OpenAi => {
                 inference_keel_openai::stream_with_tools(
-                    &self.cloud,
-                    "https://api.openai.com/v1/responses",
+                    self.http(Provider::OpenAi),
+                    &self.url(Provider::OpenAi, "/responses"),
                     api_key,
                     request,
                 )
@@ -360,8 +448,8 @@ impl Client {
             #[cfg(feature = "anthropic")]
             Provider::Anthropic => {
                 inference_keel_anthropic::stream_with_tools(
-                    &self.cloud,
-                    "https://api.anthropic.com/v1/messages",
+                    self.http(Provider::Anthropic),
+                    &self.url(Provider::Anthropic, "/messages"),
                     api_key,
                     request,
                 )
@@ -370,8 +458,8 @@ impl Client {
             #[cfg(feature = "gemini")]
             Provider::Gemini => {
                 inference_keel_gemini::stream_with_tools(
-                    &self.cloud,
-                    "https://generativelanguage.googleapis.com/v1beta",
+                    self.http(Provider::Gemini),
+                    &self.url(Provider::Gemini, ""),
                     api_key,
                     request,
                 )
@@ -381,7 +469,7 @@ impl Client {
             Provider::Ollama => {
                 inference_keel_ollama::stream_with_tools(
                     &self.ollama,
-                    "http://127.0.0.1:11434/api/chat",
+                    &self.url(Provider::Ollama, "/api/chat"),
                     request,
                 )
                 .await
@@ -413,8 +501,8 @@ impl Client {
                 #[cfg(feature = "openai")]
                 Provider::OpenAi => ConversationAdapter::OpenAi(
                     inference_keel_openai::conversation::Conversation::start(
-                        &self.cloud,
-                        "https://api.openai.com/v1/responses",
+                        self.http(Provider::OpenAi),
+                        &self.url(Provider::OpenAi, "/responses"),
                         api_key,
                         request,
                     )
@@ -423,8 +511,8 @@ impl Client {
                 #[cfg(feature = "anthropic")]
                 Provider::Anthropic => ConversationAdapter::Anthropic(
                     inference_keel_anthropic::conversation::Conversation::start(
-                        &self.cloud,
-                        "https://api.anthropic.com/v1/messages",
+                        self.http(Provider::Anthropic),
+                        &self.url(Provider::Anthropic, "/messages"),
                         api_key,
                         request,
                     )
@@ -433,8 +521,8 @@ impl Client {
                 #[cfg(feature = "gemini")]
                 Provider::Gemini => ConversationAdapter::Gemini(
                     inference_keel_gemini::conversation::Conversation::start(
-                        &self.cloud,
-                        "https://generativelanguage.googleapis.com/v1beta",
+                        self.http(Provider::Gemini),
+                        &self.url(Provider::Gemini, ""),
                         api_key,
                         request,
                     )
@@ -444,7 +532,7 @@ impl Client {
                 Provider::Ollama => ConversationAdapter::Ollama(
                     inference_keel_ollama::conversation::Conversation::start(
                         &self.ollama,
-                        "http://127.0.0.1:11434/api/chat",
+                        &self.url(Provider::Ollama, "/api/chat"),
                         "",
                         request,
                     )
@@ -483,8 +571,8 @@ impl Client {
             ConversationAdapter::OpenAi(conversation) => {
                 conversation
                     .submit(
-                        &self.cloud,
-                        "https://api.openai.com/v1/responses",
+                        self.http(Provider::OpenAi),
+                        &self.url(Provider::OpenAi, "/responses"),
                         api_key,
                         results,
                     )
@@ -494,8 +582,8 @@ impl Client {
             ConversationAdapter::Anthropic(conversation) => {
                 conversation
                     .submit(
-                        &self.cloud,
-                        "https://api.anthropic.com/v1/messages",
+                        self.http(Provider::Anthropic),
+                        &self.url(Provider::Anthropic, "/messages"),
                         api_key,
                         results,
                     )
@@ -505,8 +593,8 @@ impl Client {
             ConversationAdapter::Gemini(conversation) => {
                 conversation
                     .submit(
-                        &self.cloud,
-                        "https://generativelanguage.googleapis.com/v1beta",
+                        self.http(Provider::Gemini),
+                        &self.url(Provider::Gemini, ""),
                         api_key,
                         results,
                     )
@@ -515,7 +603,12 @@ impl Client {
             #[cfg(feature = "ollama")]
             ConversationAdapter::Ollama(conversation) => {
                 conversation
-                    .submit(&self.ollama, "http://127.0.0.1:11434/api/chat", "", results)
+                    .submit(
+                        &self.ollama,
+                        &self.url(Provider::Ollama, "/api/chat"),
+                        "",
+                        results,
+                    )
                     .await
             }
             #[cfg(not(any(
@@ -590,17 +683,17 @@ impl Client {
                 if let Some(selected) = effort {
                     inference_keel_ollama::stream_chat_with_effort(
                         &self.ollama,
-                        "http://127.0.0.1:11434/api/chat",
+                        &self.url(Provider::Ollama, "/api/chat"),
                         model,
                         prompt,
                         selected,
-                        "http://127.0.0.1:11434/api/show",
+                        &self.url(Provider::Ollama, "/api/show"),
                     )
                     .await
                 } else {
                     inference_keel_ollama::stream_chat(
                         &self.ollama,
-                        "http://127.0.0.1:11434/api/chat",
+                        &self.url(Provider::Ollama, "/api/chat"),
                         model,
                         prompt,
                     )
@@ -611,9 +704,9 @@ impl Client {
             Provider::OpenAi => {
                 if let Some(selected) = effort {
                     inference_keel_openai::stream_chat_with_effort(
-                        &self.cloud,
-                        "https://api.openai.com/v1/responses",
-                        &credential(provider, "OPENAI_API_KEY")?,
+                        self.http(Provider::OpenAi),
+                        &self.url(Provider::OpenAi, "/responses"),
+                        &self.key(provider)?,
                         model,
                         prompt,
                         selected,
@@ -621,9 +714,9 @@ impl Client {
                     .await
                 } else {
                     inference_keel_openai::stream_chat(
-                        &self.cloud,
-                        "https://api.openai.com/v1/responses",
-                        &credential(provider, "OPENAI_API_KEY")?,
+                        self.http(Provider::OpenAi),
+                        &self.url(Provider::OpenAi, "/responses"),
+                        &self.key(provider)?,
                         model,
                         prompt,
                     )
@@ -634,20 +727,20 @@ impl Client {
             Provider::Anthropic => {
                 if let Some(selected) = effort {
                     inference_keel_anthropic::stream_chat_with_effort(
-                        &self.cloud,
-                        "https://api.anthropic.com/v1/messages",
-                        &credential(provider, "ANTHROPIC_API_KEY")?,
+                        self.http(Provider::Anthropic),
+                        &self.url(Provider::Anthropic, "/messages"),
+                        &self.key(provider)?,
                         model,
                         prompt,
                         selected,
-                        "https://api.anthropic.com/v1/models",
+                        &self.url(Provider::Anthropic, "/models"),
                     )
                     .await
                 } else {
                     inference_keel_anthropic::stream_chat(
-                        &self.cloud,
-                        "https://api.anthropic.com/v1/messages",
-                        &credential(provider, "ANTHROPIC_API_KEY")?,
+                        self.http(Provider::Anthropic),
+                        &self.url(Provider::Anthropic, "/messages"),
+                        &self.key(provider)?,
                         model,
                         prompt,
                     )
@@ -658,9 +751,9 @@ impl Client {
             Provider::Gemini => {
                 if let Some(selected) = effort {
                     inference_keel_gemini::stream_chat_with_effort(
-                        &self.cloud,
-                        "https://generativelanguage.googleapis.com/v1beta",
-                        &credential(provider, "GEMINI_API_KEY")?,
+                        self.http(Provider::Gemini),
+                        &self.url(Provider::Gemini, ""),
+                        &self.key(provider)?,
                         model,
                         prompt,
                         selected,
@@ -668,9 +761,9 @@ impl Client {
                     .await
                 } else {
                     inference_keel_gemini::stream_chat(
-                        &self.cloud,
-                        "https://generativelanguage.googleapis.com/v1beta",
-                        &credential(provider, "GEMINI_API_KEY")?,
+                        self.http(Provider::Gemini),
+                        &self.url(Provider::Gemini, ""),
+                        &self.key(provider)?,
                         model,
                         prompt,
                     )
@@ -684,14 +777,6 @@ impl Client {
             }),
         }
     }
-}
-
-#[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
-fn credential(provider: Provider, variable: &str) -> Result<String, Error> {
-    std::env::var(variable)
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or(Error::RequestFailed(provider))
 }
 
 fn validate_model(model: &str) -> Result<(), Error> {
