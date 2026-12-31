@@ -2,6 +2,7 @@
 use futures_util::{Stream, StreamExt, stream};
 use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU32;
 
 use inference_keel_core::{
     Error, EventStream, Provider, ReasoningEffort, StreamEvent, TokenUsage, ToolRequest,
@@ -14,9 +15,13 @@ const PROVIDER: Provider = Provider::Anthropic;
 const API_VERSION: &str = "2023-06-01";
 // The effort guide documents output_config against this API version.
 const EFFORT_API_VERSION: &str = "2026-10-21";
-// The Messages API requires a limit. This initial text-only interface does not
-// yet expose a caller-supplied max_tokens setting.
-const MAX_OUTPUT_TOKENS: u32 = 1024;
+/// Sent when the caller sets no limit, because the Messages API requires one.
+pub const DEFAULT_MAX_OUTPUT_TOKENS: NonZeroU32 = NonZeroU32::new(1024).unwrap();
+
+/// Both mean a cut answer: the limit of the request, or the context window of the model.
+fn reached_limit(stop_reason: &str) -> bool {
+    matches!(stop_reason, "max_tokens" | "model_context_window_exceeded")
+}
 
 #[derive(Serialize)]
 struct Request<'a> {
@@ -26,7 +31,7 @@ struct Request<'a> {
     tools: Option<Vec<serde_json::Value>>,
     model: &'a str,
     messages: [Message<'a>; 1],
-    max_tokens: u32,
+    max_tokens: NonZeroU32,
     stream: bool,
 }
 
@@ -42,10 +47,13 @@ pub async fn stream_chat(
     api_key: &str,
     model: &str,
     prompt: &str,
+    max_output_tokens: Option<NonZeroU32>,
 ) -> Result<EventStream, Error> {
-    stream_chat_inner(http, endpoint, api_key, model, prompt, None).await
+    let request = request(model, prompt, None, max_output_tokens);
+    send(http, endpoint, api_key, request, API_VERSION, None).await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn stream_chat_with_effort(
     http: &reqwest::Client,
     endpoint: &str,
@@ -54,21 +62,21 @@ pub async fn stream_chat_with_effort(
     prompt: &str,
     effort: &ReasoningEffort,
     metadata_endpoint: &str,
+    max_output_tokens: Option<NonZeroU32>,
 ) -> Result<EventStream, Error> {
     let profile = model_efforts(http, metadata_endpoint, api_key, model).await?;
     inference_keel_core::validate_reasoning_effort(PROVIDER, profile.as_ref(), effort)?;
-    stream_chat_inner(
-        http,
-        endpoint,
-        api_key,
-        model,
-        prompt,
-        Some(inference_keel_http::named_effort_json(PROVIDER, effort)?),
-    )
-    .await
+    let wire = inference_keel_http::named_effort_json(PROVIDER, effort)?;
+    let request = request(model, prompt, Some(wire), max_output_tokens);
+    send(http, endpoint, api_key, request, EFFORT_API_VERSION, None).await
 }
 
-fn request<'a>(model: &'a str, prompt: &'a str, wire: Option<serde_json::Value>) -> Request<'a> {
+fn request<'a>(
+    model: &'a str,
+    prompt: &'a str,
+    wire: Option<serde_json::Value>,
+    max_output_tokens: Option<NonZeroU32>,
+) -> Request<'a> {
     Request {
         output_config: wire,
         tools: None,
@@ -77,33 +85,9 @@ fn request<'a>(model: &'a str, prompt: &'a str, wire: Option<serde_json::Value>)
             role: "user",
             content: prompt,
         }],
-        max_tokens: MAX_OUTPUT_TOKENS,
+        max_tokens: max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
         stream: true,
     }
-}
-
-async fn stream_chat_inner(
-    http: &reqwest::Client,
-    endpoint: &str,
-    api_key: &str,
-    model: &str,
-    prompt: &str,
-    wire: Option<serde_json::Value>,
-) -> Result<EventStream, Error> {
-    let version = if wire.is_some() {
-        EFFORT_API_VERSION
-    } else {
-        API_VERSION
-    };
-    send(
-        http,
-        endpoint,
-        api_key,
-        request(model, prompt, wire),
-        version,
-        None,
-    )
-    .await
 }
 
 pub async fn stream_with_tools(
@@ -111,11 +95,12 @@ pub async fn stream_with_tools(
     endpoint: &str,
     api_key: &str,
     input: ToolRequest<'_>,
+    max_output_tokens: Option<NonZeroU32>,
 ) -> Result<EventStream, Error> {
     if input.prompt.trim().is_empty() {
         return Err(Error::EmptyPrompt);
     }
-    let mut req = request(input.model, input.prompt, None);
+    let mut req = request(input.model, input.prompt, None, max_output_tokens);
     req.tools = Some(tools::definitions(input.tools)?);
     send(
         http,
@@ -266,7 +251,8 @@ impl Usage {
 #[derive(Default)]
 struct Cursor {
     started: bool,
-    ended: bool,
+    /// How the stream ends once the pending events are out.
+    end: Option<Result<(), Error>>,
     stop_reason: Option<String>,
     usage: Usage,
     blocks: Option<tools::Blocks>,
@@ -295,8 +281,8 @@ fn decode_inner(
                 if let Some(output) = cursor.pending.pop_front() {
                     return Ok(Some((output, (events, cursor))));
                 }
-                if cursor.ended {
-                    return Ok(None);
+                if let Some(end) = cursor.end {
+                    return end.map(|()| None);
                 }
                 let failure = Error::StreamFailed(PROVIDER);
                 let payload = events.next().await.ok_or(failure)??;
@@ -371,7 +357,11 @@ fn decode_inner(
                         None
                     }
                     WireEvent::MessageStop => {
-                        if let Some(blocks) = cursor.blocks.take() {
+                        let mut end = Ok(());
+                        if cursor.stop_reason.as_deref().is_some_and(reached_limit) {
+                            // No tool call of a cut answer is proposed, not even a complete one.
+                            end = Err(Error::OutputLimitReached(PROVIDER));
+                        } else if let Some(blocks) = cursor.blocks.take() {
                             let calls = blocks.finish(cursor.stop_reason.as_deref())?;
                             cursor
                                 .pending
@@ -382,7 +372,7 @@ fn decode_inner(
                         ) {
                             return Err(failure);
                         }
-                        cursor.ended = true;
+                        cursor.end = Some(end);
                         if let Some(usage) = cursor.usage.normalized()? {
                             cursor.pending.push_back(StreamEvent::Usage(usage));
                         }
@@ -462,7 +452,7 @@ mod tests {
             ],
             vec![
                 START,
-                r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":1024}}"#,
+                r#"{"type":"message_delta","delta":{"stop_reason":"refusal"}}"#,
                 STOP,
             ],
             vec![START, "{malformed}"],
@@ -471,6 +461,45 @@ mod tests {
                 fixture(&payloads).await,
                 [Err(Error::StreamFailed(PROVIDER))]
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn answer_that_reaches_the_limit_keeps_its_text_and_usage() {
+        for reason in ["max_tokens", "model_context_window_exceeded"] {
+            let stopped = format!(
+                r#"{{"type":"message_delta","delta":{{"stop_reason":"{reason}"}},"usage":{{"output_tokens":1024}}}}"#
+            );
+            let text =
+                r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"cut"}}"#;
+            assert_eq!(
+                fixture(&[START, text, &stopped, STOP]).await,
+                [
+                    Ok(StreamEvent::TextDelta("cut".into())),
+                    Ok(StreamEvent::Usage(TokenUsage {
+                        input_tokens: None,
+                        output_tokens: Some(1024)
+                    })),
+                    Err(Error::OutputLimitReached(PROVIDER)),
+                ]
+            );
+            // A stream that breaks off before its terminal event is still a failed stream.
+            assert_eq!(
+                fixture(&[START, &stopped]).await,
+                [Err(Error::StreamFailed(PROVIDER))]
+            );
+        }
+    }
+
+    #[test]
+    fn output_limit_uses_native_wire_shape() {
+        use inference_keel_http::conversation::Protocol;
+        for (limit, expected) in [(None, 1024), (NonZeroU32::new(9000), 9000)] {
+            let text = serde_json::to_value(request("fixture", "prompt", None, limit)).unwrap();
+            assert_eq!(text["max_tokens"], expected);
+            let turn = conversation::MessagesProtocol::body("fixture", &[], &[], limit).unwrap();
+            let turn: serde_json::Value = serde_json::from_slice(&turn).unwrap();
+            assert_eq!(turn["max_tokens"], expected);
         }
     }
 
@@ -532,7 +561,7 @@ mod tests {
                 socket.write_all(response.as_bytes()).await.unwrap();
             });
             let http = reqwest::Client::builder().no_proxy().build().unwrap();
-            let events: Vec<_> = stream_chat(&http, &endpoint, "synthetic-key", "fixture-claude", "synthetic prompt")
+            let events: Vec<_> = stream_chat(&http, &endpoint, "synthetic-key", "fixture-claude", "synthetic prompt", None)
                 .await.unwrap().collect().await;
             server.await.unwrap();
             assert_eq!(events, [Ok(StreamEvent::TextDelta("fixture".into()))]);
@@ -560,7 +589,7 @@ mod effort_wire_tests {
         .unwrap();
         assert_eq!(actual, json!({"effort":"high"}));
         assert_optional_json_field("output_config", actual, |wire| {
-            request("fixture", "prompt", wire)
+            request("fixture", "prompt", wire, None)
         });
         assert_eq!(
             inference_keel_http::named_effort_json(PROVIDER, &ReasoningEffort::Toggle(false)),
@@ -592,6 +621,7 @@ mod effort_http_tests {
             "prompt",
             &ReasoningEffort::Named("high".into()),
             &format!("{base}/v1/models"),
+            None,
         )
         .await
     }

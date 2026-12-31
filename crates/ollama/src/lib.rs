@@ -3,7 +3,7 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use inference_keel_core::{Error, EventStream, Provider, StreamEvent, TokenUsage, ToolRequest};
 use inference_keel_http::complete_calls::CompleteCalls;
 use serde::{Deserialize, Serialize};
-use std::{collections::VecDeque, io, time::Duration};
+use std::{collections::VecDeque, io, num::NonZeroU32, time::Duration};
 pub mod conversation;
 mod tools;
 use tokio_util::{
@@ -20,9 +20,28 @@ struct Request<'a> {
     think: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<serde_json::Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    options: Option<Options>,
     model: &'a str,
     stream: bool,
     messages: [Message<'a>; 1],
+}
+
+/// Runtime options of the request. Without `num_predict` Ollama applies its own limit.
+#[derive(Serialize)]
+struct Options {
+    num_predict: NonZeroU32,
+}
+
+impl Options {
+    fn new(max_output_tokens: Option<NonZeroU32>) -> Option<Self> {
+        max_output_tokens.map(|num_predict| Self { num_predict })
+    }
+}
+
+/// Ollama names the output limit and a full context window by the same reason.
+fn reached_limit(done_reason: Option<&str>) -> bool {
+    done_reason == Some("length")
 }
 
 #[derive(Serialize)]
@@ -64,8 +83,10 @@ pub async fn stream_chat(
     endpoint: &str,
     model: &str,
     prompt: &str,
+    max_output_tokens: Option<NonZeroU32>,
 ) -> Result<EventStream, Error> {
-    stream_chat_inner(http, endpoint, model, prompt, None).await
+    let request = request(model, prompt, None, max_output_tokens);
+    send(http, endpoint, request, None).await
 }
 
 pub async fn stream_chat_with_effort(
@@ -75,10 +96,12 @@ pub async fn stream_chat_with_effort(
     prompt: &str,
     effort: &ReasoningEffort,
     metadata_endpoint: &str,
+    max_output_tokens: Option<NonZeroU32>,
 ) -> Result<EventStream, Error> {
     let profile = reasoning_efforts(http, metadata_endpoint, model).await?;
     inference_keel_core::validate_reasoning_effort(PROVIDER, profile.as_ref(), effort)?;
-    stream_chat_inner(http, endpoint, model, prompt, Some(effort_wire(effort)?)).await
+    let request = request(model, prompt, Some(effort_wire(effort)?), max_output_tokens);
+    send(http, endpoint, request, None).await
 }
 
 fn effort_wire(effort: &ReasoningEffort) -> Result<serde_json::Value, Error> {
@@ -90,10 +113,16 @@ fn effort_wire(effort: &ReasoningEffort) -> Result<serde_json::Value, Error> {
     Ok(wire)
 }
 
-fn request<'a>(model: &'a str, prompt: &'a str, wire: Option<serde_json::Value>) -> Request<'a> {
+fn request<'a>(
+    model: &'a str,
+    prompt: &'a str,
+    wire: Option<serde_json::Value>,
+    max_output_tokens: Option<NonZeroU32>,
+) -> Request<'a> {
     Request {
         think: wire,
         tools: None,
+        options: Options::new(max_output_tokens),
         model,
         stream: true,
         messages: [Message {
@@ -103,23 +132,14 @@ fn request<'a>(model: &'a str, prompt: &'a str, wire: Option<serde_json::Value>)
     }
 }
 
-async fn stream_chat_inner(
-    http: &reqwest::Client,
-    endpoint: &str,
-    model: &str,
-    prompt: &str,
-    wire: Option<serde_json::Value>,
-) -> Result<EventStream, Error> {
-    send(http, endpoint, request(model, prompt, wire), None).await
-}
-
 /// Proposes function calls from a native local, loopback-only Ollama endpoint.
 pub async fn stream_with_tools(
     http: &reqwest::Client,
     endpoint: &str,
     input: ToolRequest<'_>,
+    max_output_tokens: Option<NonZeroU32>,
 ) -> Result<EventStream, Error> {
-    let mut body = request(input.model, input.prompt, None);
+    let mut body = request(input.model, input.prompt, None, max_output_tokens);
     body.tools = Some(tools::definitions(input.tools)?);
     let endpoint = tools::local_endpoint(endpoint)?;
     let calls = CompleteCalls::new(
@@ -151,16 +171,16 @@ async fn send(
         LinesCodec::new_with_max_length(MAX_LINE_BYTES),
     );
     let frames = stream::try_unfold(
-        (lines, false, VecDeque::new(), calls),
-        |(mut lines, mut complete, mut pending, mut calls)| async move {
+        (lines, None::<Result<(), Error>>, VecDeque::new(), calls),
+        |(mut lines, mut end, mut pending, mut calls)| async move {
             let failure = Error::StreamFailed(PROVIDER);
             loop {
                 if let Some(event) = pending.pop_front() {
-                    return Ok(Some((event, (lines, complete, pending, calls))));
+                    return Ok(Some((event, (lines, end, pending, calls))));
                 }
                 // Text-only API preserves the existing done-frame contract.
-                if complete {
-                    return Ok(None);
+                if let Some(end) = end {
+                    return end.map(|()| None);
                 }
                 let line = lines
                     .next()
@@ -198,7 +218,9 @@ async fn send(
                     }
                 }
                 if done {
-                    if let Some(buffer) = calls.take() {
+                    let cut = reached_limit(frame.done_reason.as_deref());
+                    // No tool call of a cut answer is proposed, not even a complete one.
+                    if let Some(buffer) = calls.take().filter(|_| !cut) {
                         if frame
                             .done_reason
                             .as_deref()
@@ -220,7 +242,11 @@ async fn send(
                             output_tokens: frame.eval_count,
                         }));
                     }
-                    complete = true;
+                    end = Some(if cut {
+                        Err(Error::OutputLimitReached(PROVIDER))
+                    } else {
+                        Ok(())
+                    });
                 }
             }
         },
@@ -287,6 +313,7 @@ mod tests {
             &endpoint,
             "gpt-local:latest",
             "synthetic prompt",
+            None,
         )
         .await
         .unwrap()
@@ -328,6 +355,42 @@ mod tests {
         );
         let events = simulate(&["{\"error\":\"should not leak\"}\n"]).await;
         assert_eq!(events, [Err(Error::StreamFailed(PROVIDER))]);
+    }
+
+    #[tokio::test]
+    async fn answer_that_reaches_the_limit_keeps_its_text_and_usage() {
+        assert_eq!(
+            simulate(&[
+                "{\"message\":{\"content\":\"cut\"},\"done\":true,\"done_reason\":\"length\",\"eval_count\":1}\n",
+            ])
+            .await,
+            [
+                Ok(StreamEvent::TextDelta("cut".into())),
+                Ok(StreamEvent::Usage(TokenUsage {
+                    input_tokens: None,
+                    output_tokens: Some(1)
+                })),
+                Err(Error::OutputLimitReached(PROVIDER)),
+            ]
+        );
+    }
+
+    #[test]
+    fn output_limit_uses_native_wire_shape() {
+        use inference_keel_http::conversation::Protocol;
+        for (limit, expected) in [
+            (None, None),
+            (
+                NonZeroU32::new(9000),
+                Some(serde_json::json!({"num_predict":9000})),
+            ),
+        ] {
+            let text = serde_json::to_value(request("fixture", "prompt", None, limit)).unwrap();
+            assert_eq!(text.get("options"), expected.as_ref());
+            let turn = conversation::ChatProtocol::body("fixture", &[], &[], limit).unwrap();
+            let turn: serde_json::Value = serde_json::from_slice(&turn).unwrap();
+            assert_eq!(turn.get("options"), expected.as_ref());
+        }
     }
 
     #[tokio::test]
@@ -499,7 +562,9 @@ mod effort_wire_tests {
     fn selected_effort_uses_native_wire_shape() {
         let actual = effort_wire(&ReasoningEffort::Named("high".into())).unwrap();
         assert_eq!(actual, json!("high"));
-        assert_optional_json_field("think", actual, |wire| request("fixture", "prompt", wire));
+        assert_optional_json_field("think", actual, |wire| {
+            request("fixture", "prompt", wire, None)
+        });
         assert_eq!(
             effort_wire(&ReasoningEffort::Toggle(false)).unwrap(),
             json!(false)
@@ -524,6 +589,7 @@ mod effort_http_tests {
             "prompt",
             &ReasoningEffort::Toggle(false),
             &format!("{base}/api/show"),
+            None,
         )
         .await
     }
