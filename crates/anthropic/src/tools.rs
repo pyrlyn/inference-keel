@@ -26,6 +26,9 @@ enum Content {
 struct Pending {
     content: Content,
     closed: bool,
+    /// The arguments ended as invalid JSON. The answer may have reached the output limit inside
+    /// them, and only the stop reason, which comes later, tells that apart from a broken stream.
+    malformed: bool,
 }
 
 pub(super) struct Blocks {
@@ -74,6 +77,7 @@ impl Blocks {
             Pending {
                 content,
                 closed: false,
+                malformed: false,
             },
         );
         Ok(())
@@ -110,10 +114,9 @@ impl Blocks {
             // `input: {}`, which `start` requires.
             if call.arguments_json.trim().is_empty() {
                 call.arguments_json = "{}".to_owned();
-            } else if !serde_json::from_str::<Value>(&call.arguments_json)
-                .is_ok_and(|value| value.is_object())
-            {
-                return Err(FAILED);
+            } else {
+                pending.malformed = !serde_json::from_str::<Value>(&call.arguments_json)
+                    .is_ok_and(|value| value.is_object());
             }
         }
         pending.closed = true;
@@ -121,7 +124,7 @@ impl Blocks {
     }
 
     pub fn finish(self, reason: Option<&str>) -> Result<Vec<FunctionCall>, Error> {
-        if self.pending.values().any(|p| !p.closed) {
+        if self.pending.values().any(|p| !p.closed || p.malformed) {
             return Err(FAILED);
         }
         match (reason, self.ids.is_empty()) {
@@ -195,6 +198,7 @@ mod tests {
                     prompt: "prompt",
                     tools: &[definition()],
                 },
+                None,
             )
             .await
             .unwrap()
@@ -244,7 +248,6 @@ mod tests {
         let cases = [
             vec![],
             vec![json!({"type":"error"})],
-            terminal("max_tokens"),
             terminal("end_turn"),
             terminal("schema_enforcement_failed"),
         ];
@@ -272,6 +275,30 @@ mod tests {
         ] {
             events.extend(terminal("tool_use"));
             assert_eq!(fixture(events).await, [Err(FAILED)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn answer_that_reaches_the_limit_never_proposes_its_calls() {
+        for calls in [
+            // Cut inside the arguments, with and without the end of the block.
+            vec![start(0, "tool_a"), delta(0, r#"{"q":"va"#), close(0)],
+            vec![start(0, "tool_a"), delta(0, r#"{"q":"va"#)],
+            // Cut after a complete call: the answer may have had more of them.
+            vec![start(0, "tool_a"), delta(0, "{}"), close(0)],
+        ] {
+            let mut events = calls;
+            events.extend(terminal("max_tokens"));
+            assert_eq!(
+                fixture(events).await,
+                [
+                    Ok(StreamEvent::Usage(TokenUsage {
+                        input_tokens: Some(7),
+                        output_tokens: Some(4)
+                    })),
+                    Err(Error::OutputLimitReached(PROVIDER)),
+                ]
+            );
         }
     }
 

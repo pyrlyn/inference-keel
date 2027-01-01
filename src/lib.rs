@@ -14,6 +14,7 @@ mod config;
 pub use config::ProviderConfig;
 
 use futures_util::StreamExt;
+use std::num::NonZeroU32;
 
 /// Opaque, completed-turn conversation. Raw output items and credentials are
 /// never exposed or persisted. Only enabled adapters can construct one.
@@ -47,6 +48,8 @@ impl ToolConversation {
     }
 }
 
+/// A clone shares the connections of the original and can have its own output limit.
+#[derive(Clone)]
 pub struct Client {
     #[cfg(any(
         feature = "openai",
@@ -58,6 +61,7 @@ pub struct Client {
     #[cfg(feature = "ollama")]
     ollama: reqwest::Client,
     providers: Vec<(Provider, ProviderConfig)>,
+    max_output_tokens: Option<NonZeroU32>,
 }
 
 /// Shows which providers are configured, never a key.
@@ -99,6 +103,7 @@ impl Client {
             #[cfg(feature = "ollama")]
             ollama: inference_keel_ollama::client()?,
             providers: Vec::new(),
+            max_output_tokens: None,
         })
     }
 
@@ -159,6 +164,23 @@ impl Client {
             Some(config) => config.key(provider),
             None => config::environment_key(provider),
         }
+    }
+
+    /// Sets the most output tokens a model may generate for one answer; reasoning tokens count
+    /// where the provider counts them. A tool conversation keeps the limit it was started with.
+    ///
+    /// Without it Anthropic, which requires a limit, gets 1024, and the other providers apply
+    /// their own default. An answer that reaches a limit, set here or not, ends with
+    /// [`Error::OutputLimitReached`].
+    #[must_use]
+    pub fn with_max_output_tokens(mut self, limit: NonZeroU32) -> Self {
+        self.max_output_tokens = Some(limit);
+        self
+    }
+
+    /// The limit set with [`Self::with_max_output_tokens`].
+    pub fn max_output_tokens(&self) -> Option<NonZeroU32> {
+        self.max_output_tokens
     }
 
     /// Reports features implemented in this build, not live model, quota or credential status.
@@ -442,6 +464,7 @@ impl Client {
                     &self.url(Provider::OpenAi, "/responses"),
                     api_key,
                     request,
+                    self.max_output_tokens,
                 )
                 .await
             }
@@ -452,6 +475,7 @@ impl Client {
                     &self.url(Provider::Anthropic, "/messages"),
                     api_key,
                     request,
+                    self.max_output_tokens,
                 )
                 .await
             }
@@ -462,6 +486,7 @@ impl Client {
                     &self.url(Provider::Gemini, ""),
                     api_key,
                     request,
+                    self.max_output_tokens,
                 )
                 .await
             }
@@ -471,6 +496,7 @@ impl Client {
                     &self.ollama,
                     &self.url(Provider::Ollama, "/api/chat"),
                     request,
+                    self.max_output_tokens,
                 )
                 .await
             }
@@ -505,6 +531,7 @@ impl Client {
                         &self.url(Provider::OpenAi, "/responses"),
                         api_key,
                         request,
+                        self.max_output_tokens,
                     )
                     .await?,
                 ),
@@ -515,6 +542,7 @@ impl Client {
                         &self.url(Provider::Anthropic, "/messages"),
                         api_key,
                         request,
+                        self.max_output_tokens,
                     )
                     .await?,
                 ),
@@ -525,6 +553,7 @@ impl Client {
                         &self.url(Provider::Gemini, ""),
                         api_key,
                         request,
+                        self.max_output_tokens,
                     )
                     .await?,
                 ),
@@ -535,6 +564,7 @@ impl Client {
                         &self.url(Provider::Ollama, "/api/chat"),
                         "",
                         request,
+                        self.max_output_tokens,
                     )
                     .await?,
                 ),
@@ -688,6 +718,7 @@ impl Client {
                         prompt,
                         selected,
                         &self.url(Provider::Ollama, "/api/show"),
+                        self.max_output_tokens,
                     )
                     .await
                 } else {
@@ -696,6 +727,7 @@ impl Client {
                         &self.url(Provider::Ollama, "/api/chat"),
                         model,
                         prompt,
+                        self.max_output_tokens,
                     )
                     .await
                 }
@@ -710,6 +742,7 @@ impl Client {
                         model,
                         prompt,
                         selected,
+                        self.max_output_tokens,
                     )
                     .await
                 } else {
@@ -719,6 +752,7 @@ impl Client {
                         &self.key(provider)?,
                         model,
                         prompt,
+                        self.max_output_tokens,
                     )
                     .await
                 }
@@ -734,6 +768,7 @@ impl Client {
                         prompt,
                         selected,
                         &self.url(Provider::Anthropic, "/models"),
+                        self.max_output_tokens,
                     )
                     .await
                 } else {
@@ -743,6 +778,7 @@ impl Client {
                         &self.key(provider)?,
                         model,
                         prompt,
+                        self.max_output_tokens,
                     )
                     .await
                 }
@@ -757,6 +793,7 @@ impl Client {
                         model,
                         prompt,
                         selected,
+                        self.max_output_tokens,
                     )
                     .await
                 } else {
@@ -766,6 +803,7 @@ impl Client {
                         &self.key(provider)?,
                         model,
                         prompt,
+                        self.max_output_tokens,
                     )
                     .await
                 }
@@ -797,6 +835,16 @@ mod tests {
         for model in ["", " vendor", "vendor::test", "multi word"] {
             assert_eq!(validate_model(model), Err(Error::InvalidModel));
         }
+    }
+
+    #[test]
+    fn output_limit_is_unset_by_default_and_belongs_to_one_client() {
+        let client = Client::new().unwrap();
+        let limited = client
+            .clone()
+            .with_max_output_tokens(NonZeroU32::new(9000).unwrap());
+        assert_eq!(client.max_output_tokens(), None);
+        assert_eq!(limited.max_output_tokens(), NonZeroU32::new(9000));
     }
 
     #[test]

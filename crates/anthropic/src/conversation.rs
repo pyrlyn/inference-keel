@@ -1,5 +1,5 @@
 //! Completed local tool turns using native Messages replay.
-use super::{EFFORT_API_VERSION, MAX_OUTPUT_TOKENS, PROVIDER, Usage, tools};
+use super::{DEFAULT_MAX_OUTPUT_TOKENS, EFFORT_API_VERSION, PROVIDER, Usage, reached_limit, tools};
 use inference_keel_core::{Capability, Error, FunctionCall, FunctionResult, ToolTurn};
 use inference_keel_http::{
     MAX_FUNCTION_ARGUMENT_BYTES, MAX_FUNCTION_CALLS,
@@ -7,7 +7,7 @@ use inference_keel_http::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::{collections::HashSet, num::NonZeroU32};
 
 const FAILED: Error = Error::RequestFailed(PROVIDER);
 const UNSUPPORTED: Error = Error::Unsupported {
@@ -26,20 +26,8 @@ struct Request<'a> {
     model: &'a str,
     tools: &'a [Value],
     messages: &'a [Value],
-    max_tokens: u32,
+    max_tokens: NonZeroU32,
     stream: bool,
-}
-
-impl<'a> Request<'a> {
-    fn new(model: &'a str, tools: &'a [Value], messages: &'a [Value]) -> Self {
-        Self {
-            model,
-            tools,
-            messages,
-            max_tokens: MAX_OUTPUT_TOKENS,
-            stream: false,
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -62,8 +50,19 @@ impl Protocol for MessagesProtocol {
 
     const PROVIDER: inference_keel_core::Provider = PROVIDER;
 
-    fn body(model: &str, tools: &[Value], history: &[Value]) -> Result<Vec<u8>, Error> {
-        bounded_json(&Request::new(model, tools, history))
+    fn body(
+        model: &str,
+        tools: &[Value],
+        history: &[Value],
+        max_output_tokens: Option<NonZeroU32>,
+    ) -> Result<Vec<u8>, Error> {
+        bounded_json(&Request {
+            model,
+            tools,
+            messages: history,
+            max_tokens: max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
+            stream: false,
+        })
     }
 
     fn authenticated_request(
@@ -101,6 +100,9 @@ fn validate_response(
     definitions: &[Value],
     history: &[Value],
 ) -> Result<ToolTurn, Error> {
+    if reached_limit(&response.stop_reason) {
+        return Err(Error::OutputLimitReached(PROVIDER));
+    }
     if response.role != "assistant"
         || !matches!(
             response.stop_reason.as_str(),
@@ -220,6 +222,7 @@ mod tests {
                 prompt: "prompt",
                 tools: &[tool()],
             },
+            None,
         )
         .await
     }
@@ -265,7 +268,7 @@ mod tests {
                 &mut conversation,
                 &client,
                 &endpoint,
-                FAILED,
+                Error::OutputLimitReached(PROVIDER),
                 ToolTurn {
                     text: "Done".into(),
                     calls: vec![],
@@ -283,7 +286,14 @@ mod tests {
     #[tokio::test]
     async fn malformed_unsupported_and_incomplete_responses_never_create_state() {
         let cases = [
-            (response(vec![call("x")], "max_tokens"), FAILED),
+            (
+                response(vec![call("x")], "max_tokens"),
+                Error::OutputLimitReached(PROVIDER),
+            ),
+            (
+                response(vec![], "model_context_window_exceeded"),
+                Error::OutputLimitReached(PROVIDER),
+            ),
             (response(vec![call("x")], "end_turn"), FAILED),
             (response(vec![], "tool_use"), FAILED),
             (response(vec![call("x"), call("x")], "tool_use"), FAILED),

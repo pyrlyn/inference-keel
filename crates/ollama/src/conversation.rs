@@ -1,5 +1,5 @@
 //! Completed native Ollama chat tool turns. No Cloud or automatic execution.
-use super::{PROVIDER, tools};
+use super::{Options, PROVIDER, reached_limit, tools};
 use inference_keel_core::{Capability, Error, FunctionResult, FunctionTool, TokenUsage, ToolTurn};
 use inference_keel_http::{
     complete_calls::CompleteCalls,
@@ -7,7 +7,10 @@ use inference_keel_http::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    num::NonZeroU32,
+};
 
 const FAILED: Error = Error::RequestFailed(PROVIDER);
 const UNSUPPORTED: Error = Error::Unsupported {
@@ -25,6 +28,8 @@ struct Request<'a> {
     messages: &'a [Value],
     tools: &'a [Value],
     stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    options: Option<Options>,
 }
 
 #[derive(Deserialize)]
@@ -56,12 +61,18 @@ impl Protocol for ChatProtocol {
             }).collect::<Vec<_>>();
         history.extend(messages);
     }
-    fn body(model: &str, tools: &[Value], history: &[Value]) -> Result<Vec<u8>, Error> {
+    fn body(
+        model: &str,
+        tools: &[Value],
+        history: &[Value],
+        max_output_tokens: Option<NonZeroU32>,
+    ) -> Result<Vec<u8>, Error> {
         bounded_json(&Request {
             model,
             messages: history,
             tools,
             stream: false,
+            options: Options::new(max_output_tokens),
         })
     }
     fn authenticated_request(
@@ -90,6 +101,9 @@ fn validate_response(
     definitions: &[Value],
     history: &[Value],
 ) -> Result<ToolTurn, Error> {
+    if response.done && response.error.is_none() && reached_limit(response.done_reason.as_deref()) {
+        return Err(Error::OutputLimitReached(PROVIDER));
+    }
     if !response.done
         || response.error.is_some()
         || response
@@ -215,6 +229,7 @@ mod tests {
                 prompt: "prompt",
                 tools: &[definition()],
             },
+            None,
         )
         .await
     }
@@ -266,7 +281,7 @@ mod tests {
                     &mut conv,
                     &client,
                     &endpoint,
-                    FAILED,
+                    Error::OutputLimitReached(PROVIDER),
                     ToolTurn {
                         text: "Done".into(),
                         calls: vec![],
@@ -290,7 +305,7 @@ mod tests {
             ),
             (
                 response(assistant(vec![call(None, 1)]), true, "length"),
-                FAILED,
+                Error::OutputLimitReached(PROVIDER),
             ),
             (
                 response(

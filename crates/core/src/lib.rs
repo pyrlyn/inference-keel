@@ -57,6 +57,9 @@ pub enum Error {
     EmptyPrompt,
     RequestFailed(Provider),
     StreamFailed(Provider),
+    /// The answer is cut: the model reached the output limit or the end of its context window.
+    /// A stream yields the text it received and the usage before this error, never a tool call.
+    OutputLimitReached(Provider),
 }
 
 impl fmt::Display for Error {
@@ -96,6 +99,9 @@ impl fmt::Display for Error {
             Self::EmptyPrompt => f.write_str("the prompt is empty"),
             Self::RequestFailed(p) => write!(f, "could not start the request to {p:?}"),
             Self::StreamFailed(p) => write!(f, "stream from {p:?} failed"),
+            Self::OutputLimitReached(p) => {
+                write!(f, "the answer from {p:?} reached the output token limit")
+            }
         }
     }
 }

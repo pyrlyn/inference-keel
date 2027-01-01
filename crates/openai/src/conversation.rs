@@ -1,10 +1,10 @@
 //! Stateless, caller-driven function result continuation. No provider state or
 //! credential is persisted; opaque replay data is private and never formatted.
-use super::{PROVIDER, RawUsage, tools};
-use inference_keel_core::{Capability, Error, FunctionResult, TokenUsage, ToolTurn};
+use super::{IncompleteDetails, PROVIDER, RawUsage, reached_limit, tools};
+use inference_keel_core::{Capability, Error, FunctionResult, ToolTurn};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::{collections::HashSet, num::NonZeroU32};
 
 #[cfg(test)]
 use inference_keel_http::conversation::{LIMIT, ordered_results};
@@ -29,24 +29,14 @@ struct Request<'a> {
     store: bool,
     include: [&'static str; 1],
     stream: bool,
-}
-
-impl<'a> Request<'a> {
-    fn new(model: &'a str, tools: &'a [Value], input: &'a [Value]) -> Self {
-        Self {
-            model,
-            tools,
-            input,
-            store: false,
-            include: ["reasoning.encrypted_content"],
-            stream: false,
-        }
-    }
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_output_tokens: Option<NonZeroU32>,
 }
 
 #[derive(Deserialize)]
 struct Response {
     status: String,
+    incomplete_details: Option<IncompleteDetails>,
     output: Vec<Value>,
     usage: Option<RawUsage>,
 }
@@ -62,8 +52,21 @@ impl Protocol for ResponsesProtocol {
 
     const PROVIDER: inference_keel_core::Provider = PROVIDER;
 
-    fn body(model: &str, tools: &[Value], history: &[Value]) -> Result<Vec<u8>, Error> {
-        bounded_json(&Request::new(model, tools, history))
+    fn body(
+        model: &str,
+        tools: &[Value],
+        history: &[Value],
+        max_output_tokens: Option<NonZeroU32>,
+    ) -> Result<Vec<u8>, Error> {
+        bounded_json(&Request {
+            model,
+            tools,
+            input: history,
+            store: false,
+            include: ["reasoning.encrypted_content"],
+            stream: false,
+            max_output_tokens,
+        })
     }
 
     fn authenticated_request(
@@ -95,6 +98,9 @@ fn validate_response(
     definitions: &[Value],
     history: &[Value],
 ) -> Result<ToolTurn, Error> {
+    if response.status == "incomplete" && reached_limit(response.incomplete_details.as_ref()) {
+        return Err(Error::OutputLimitReached(PROVIDER));
+    }
     if response.status != "completed" {
         return Err(FAILED);
     }
@@ -156,19 +162,14 @@ fn validate_response(
             _ => return Err(UNSUPPORTED),
         }
     }
-    let usage = response.usage.as_ref().and_then(|usage| {
-        (usage.input_tokens.is_some() || usage.output_tokens.is_some()).then_some(TokenUsage {
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-        })
-    });
+    let usage = response.usage.as_ref().and_then(RawUsage::normalized);
     Ok(ToolTurn { text, calls, usage })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use inference_keel_core::{FunctionTool, ToolRequest};
+    use inference_keel_core::{FunctionTool, TokenUsage, ToolRequest};
     use inference_keel_test_support::{Exchange, assert_two_call_retry, run};
 
     fn definition() -> FunctionTool {
@@ -231,6 +232,7 @@ mod tests {
                 prompt: "find values",
                 tools: &[definition()],
             },
+            None,
         )
         .await
     }
@@ -318,12 +320,30 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn turn_that_reaches_the_limit_is_not_a_failed_request() {
+        for (reason, expected) in [
+            ("max_output_tokens", Error::OutputLimitReached(PROVIDER)),
+            ("content_filter", FAILED),
+        ] {
+            let body = json!({"status":"incomplete","incomplete_details":{"reason":reason},
+                "output":[call("a")]});
+            let fixtures = vec![exchange(vec![prompt()], body.to_string())];
+            run(fixtures, |client, base| async move {
+                let result = start(&client, &format!("{base}/v1/responses")).await;
+                assert_eq!(result.err(), Some(expected));
+            })
+            .await;
+        }
+    }
+
     #[test]
     fn rejects_reused_call_ids_from_earlier_turns() {
         let history = vec![prompt(), call("a")];
         let definitions = tools::definitions(&[definition()]).unwrap();
         let duplicate = Response {
             status: "completed".into(),
+            incomplete_details: None,
             output: vec![call("a")],
             usage: None,
         };

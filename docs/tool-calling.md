@@ -70,7 +70,9 @@ stream no argument text, or only empty fragments; its call carries `{}`, the
 `input` of its `content_block_start`. A proposal is emitted only
 after all blocks close and `message_stop` arrives with stop reason `tool_use`.
 A closed block followed by a failed, refused, truncated or otherwise
-unsuccessful response never releases any tool calls. A tool-enabled response
+unsuccessful response never releases any tool calls. An answer cut at the
+[output limit](providers.md#output-limit) ends with `OutputLimitReached`, also when
+the cut falls inside the arguments of a call. A tool-enabled response
 can also finish with normal text and no proposals. Anthropic uses a single
 `tool_use.id`, which is returned in both `item_id` and `call_id`; do not
 invent an OpenAI-style second identifier. Result submission is available through the completed-turn API below. No tool execution or
