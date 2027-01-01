@@ -47,3 +47,4 @@ made when building or testing. The crate is not published.
 - [Account usage and cost reporting](docs/account-reporting.md)
 - [Ollama Cloud account usage and balances](docs/ollama-cloud.md)
 - [Function calls and stateless result continuation](docs/tool-calling.md)
+- [Remaining work](docs/remaining-work.md)
