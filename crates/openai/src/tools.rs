@@ -34,6 +34,9 @@ struct Pending {
     call: FunctionCall,
     arguments_done: bool,
     item_done: bool,
+    /// The provider ended the call without valid arguments. The answer may have reached the output
+    /// limit inside them, and only the terminal event tells that apart from a broken stream.
+    malformed: bool,
 }
 
 #[derive(Default)]
@@ -72,6 +75,7 @@ impl Calls {
                 call,
                 arguments_done: false,
                 item_done: false,
+                malformed: false,
             },
         );
         Ok(())
@@ -96,9 +100,10 @@ impl Calls {
         }
         let value = value.ok_or(FAILURE)?;
         if done {
-            if pending.call.arguments_json != value || !json_object(&value) {
+            if pending.call.arguments_json != value {
                 return Err(FAILURE);
             }
+            pending.malformed = !json_object(&value);
             pending.arguments_done = true;
         } else {
             if pending
@@ -122,13 +127,20 @@ impl Calls {
             }
             return Ok(());
         }
-        if item.status.as_deref().is_some_and(|s| s != "completed") {
-            return Err(FAILURE);
-        }
+        let incomplete = match item.status.as_deref() {
+            None | Some("completed") => false,
+            Some("incomplete") => true,
+            Some(_) => return Err(FAILURE),
+        };
         let pending = self
             .pending
             .get_mut(&index.ok_or(FAILURE)?)
             .ok_or(FAILURE)?;
+        if incomplete && !pending.item_done {
+            pending.malformed = true;
+            pending.item_done = true;
+            return Ok(());
+        }
         if !pending.arguments_done || pending.item_done || pending.call != item.into_call()? {
             return Err(FAILURE);
         }
@@ -137,7 +149,7 @@ impl Calls {
     }
 
     pub fn finish(&mut self, output: Option<Vec<Item>>) -> Result<Vec<FunctionCall>, Error> {
-        if self.pending.values().any(|p| !p.item_done) {
+        if self.pending.values().any(|p| !p.item_done || p.malformed) {
             return Err(FAILURE);
         }
         // Verify the authoritative completed response's call items as well.
@@ -273,6 +285,7 @@ mod tests {
                     prompt: "prompt",
                     tools: &[tool],
                 },
+                None,
             )
             .await
             .unwrap()
@@ -355,6 +368,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn answer_that_reaches_the_limit_never_proposes_its_calls() {
+        let part = r#"{"q":"va"#;
+        let full = r#"{"q":"value"}"#;
+        let mut cut = item(0, part);
+        cut["status"] = json!("incomplete");
+        let cut_done = event("response.output_item.done", 0, json!({"item":cut}));
+        let calls = [
+            // Cut inside the arguments, with every way the provider may end the call.
+            vec![added(0), delta(0, part)],
+            vec![added(0), delta(0, part), cut_done.clone()],
+            vec![added(0), delta(0, part), args_done(0, part), cut_done],
+            // Cut after a complete call: the answer may have had more of them.
+            vec![added(0), delta(0, full), args_done(0, full), done(0, full)],
+        ];
+        for call in calls {
+            let mut input = call.clone();
+            input.push(
+                json!({"type":"response.incomplete","response":{"status":"incomplete",
+                "incomplete_details":{"reason":"max_output_tokens"},
+                "usage":{"input_tokens":9,"output_tokens":4}}}),
+            );
+            assert_eq!(
+                fixture(input).await,
+                [
+                    Ok(StreamEvent::Usage(inference_keel_core::TokenUsage {
+                        input_tokens: Some(9),
+                        output_tokens: Some(4),
+                    })),
+                    Err(Error::OutputLimitReached(PROVIDER)),
+                ]
+            );
+        }
+        // A response that claims to be complete does not make such calls valid.
+        let mut unfinished = item(0, full);
+        unfinished["status"] = json!("incomplete");
+        for (arguments, last) in [("[]", item(0, "[]")), (full, unfinished)] {
+            let input = vec![
+                added(0),
+                delta(0, arguments),
+                args_done(0, arguments),
+                event("response.output_item.done", 0, json!({"item":last})),
+                complete(vec![item(0, arguments)]),
+            ];
+            assert_eq!(fixture(input).await, [Err(FAILURE)]);
+        }
+    }
+
+    #[tokio::test]
     async fn text_only_success_and_items_before_calls_preserve_output_order() {
         let text = json!({"type":"response.output_text.delta","delta":"Working"});
         let usage = Ok(StreamEvent::Usage(inference_keel_core::TokenUsage {
@@ -401,6 +462,7 @@ mod tests {
                 prompt: "prompt",
                 tools: &[definition()],
             },
+            None,
         )
         .await;
         assert!(matches!(result, Err(Error::RequestFailed(PROVIDER))));

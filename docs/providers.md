@@ -14,6 +14,26 @@ no TypeScript provider implementation was imported.
 
 See [organization reporting](account-reporting.md) and [Ollama Cloud reporting](ollama-cloud.md) for the separate account contracts and credential requirements.
 
+## Output limit
+
+`Client::with_max_output_tokens` sets the most output tokens a model may generate for one answer. It
+applies to every request of that client; clone the client to use another limit. A tool conversation
+keeps the limit it was started with. The provider decides which values a model accepts.
+
+| Adapter | Field | Without a limit | Reported by the provider as |
+| --- | --- | --- | --- |
+| OpenAI | [`max_output_tokens`](https://developers.openai.com/api/docs/guides/reasoning), reasoning tokens included | provider default | `response.incomplete` with reason `max_output_tokens` |
+| Anthropic | [`max_tokens`](https://platform.claude.com/docs/en/api/http/messages/create) | 1024, because the API requires a value | [stop reason](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons) `max_tokens` or `model_context_window_exceeded` |
+| Gemini | [`generationConfig.maxOutputTokens`](https://ai.google.dev/api/generate-content) | provider default | finish reason `MAX_TOKENS` |
+| Ollama | [`options.num_predict`](https://docs.ollama.com/api/chat) | default of the local model | `done_reason: "length"` |
+
+An answer that reaches the limit ends with `Error::OutputLimitReached`, on every adapter. A full
+context window ends it the same way, since OpenAI and Ollama do not tell the two apart. A stream
+yields the text it received and the reported usage before the error. It never proposes a tool call
+from such an answer, not even a complete one. A completed-turn conversation returns the error and
+keeps its previous turn. `StreamFailed` and `RequestFailed` stay for broken, refused and malformed
+responses.
+
 ## Provider onboarding
 
 Look up inference routes, versions, model IDs, stream completion, authentication,

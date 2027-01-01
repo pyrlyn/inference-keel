@@ -1,10 +1,10 @@
 //! Completed tool turns with native GenerateContent replay.
-use super::{PROVIDER, Usage, content_url, tools};
+use super::{PROVIDER, Usage, content_url, generation_config, tools};
 use inference_keel_core::{Capability, Error, FunctionResult, FunctionTool, TokenUsage, ToolTurn};
 use inference_keel_http::conversation::{Protocol, bounded_json};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::{collections::HashSet, num::NonZeroU32};
 
 const FAILED: Error = Error::RequestFailed(PROVIDER);
 const UNSUPPORTED: Error = Error::Unsupported {
@@ -30,6 +30,8 @@ struct Response {
 struct Candidate {
     #[serde(default)]
     index: usize,
+    // Absent when the output limit is reached before any content.
+    #[serde(default)]
     content: Value,
     finish_reason: String,
 }
@@ -69,13 +71,21 @@ impl Protocol for GenerateContentProtocol {
         history.push(json!({"role":"user","parts":parts}));
     }
 
-    fn body(_model: &str, tools: &[Value], history: &[Value]) -> Result<Vec<u8>, Error> {
+    fn body(
+        _model: &str,
+        tools: &[Value],
+        history: &[Value],
+        max_output_tokens: Option<NonZeroU32>,
+    ) -> Result<Vec<u8>, Error> {
         #[derive(Serialize)]
         struct Body<'a> {
+            #[serde(skip_serializing_if = "Option::is_none", rename = "generationConfig")]
+            generation_config: Option<Value>,
             tools: &'a [Value],
             contents: &'a [Value],
         }
         bounded_json(&Body {
+            generation_config: generation_config(None, max_output_tokens),
             tools,
             contents: history,
         })
@@ -133,6 +143,9 @@ fn validate_response(
         return Err(FAILED);
     }
     let candidate = &response.candidates[0];
+    if candidate.index == 0 && candidate.finish_reason == "MAX_TOKENS" {
+        return Err(Error::OutputLimitReached(PROVIDER));
+    }
     if candidate.index != 0
         || candidate.finish_reason != "STOP"
         || candidate.content["role"] != "model"
@@ -259,6 +272,7 @@ mod tests {
                 prompt: "prompt",
                 tools: &[tool()],
             },
+            None,
         )
         .await
     }
@@ -298,7 +312,7 @@ mod tests {
                 &mut conv,
                 &client,
                 &endpoint,
-                FAILED,
+                Error::OutputLimitReached(PROVIDER),
                 ToolTurn {
                     text: "Done".into(),
                     calls: vec![],
@@ -316,7 +330,15 @@ mod tests {
     #[tokio::test]
     async fn malformed_terminal_and_unreplayable_parts_never_create_state() {
         let cases = [
-            (response(vec![call(None, 1)], "MAX_TOKENS"), FAILED),
+            (
+                response(vec![call(None, 1)], "MAX_TOKENS"),
+                Error::OutputLimitReached(PROVIDER),
+            ),
+            // The limit may be reached before there is any content.
+            (
+                json!({"candidates":[{"finishReason":"MAX_TOKENS"}]}).to_string(),
+                Error::OutputLimitReached(PROVIDER),
+            ),
             (
                 response(vec![call(Some("x"), 1), call(Some("x"), 2)], "STOP"),
                 FAILED,

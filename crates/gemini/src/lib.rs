@@ -7,7 +7,7 @@ use inference_keel_core::{
 };
 use reqwest::{Client, Url, header::HeaderValue};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::{collections::VecDeque, num::NonZeroU32};
 
 const PROVIDER: Provider = Provider::Gemini;
 const REQUEST_FAILED: Error = Error::RequestFailed(PROVIDER);
@@ -133,8 +133,10 @@ pub async fn stream_chat(
     api_key: &str,
     model: &str,
     prompt: &str,
+    max_output_tokens: Option<NonZeroU32>,
 ) -> Result<EventStream, Error> {
-    stream_chat_inner(http, endpoint, api_key, model, prompt, None).await
+    let body = request(prompt, None, max_output_tokens);
+    send(http, endpoint, api_key, model, body, State::default()).await
 }
 
 pub async fn stream_chat_with_effort(
@@ -144,18 +146,12 @@ pub async fn stream_chat_with_effort(
     model: &str,
     prompt: &str,
     effort: &ReasoningEffort,
+    max_output_tokens: Option<NonZeroU32>,
 ) -> Result<EventStream, Error> {
     let profile = reasoning_efforts(model);
     inference_keel_core::validate_reasoning_effort(PROVIDER, profile.as_ref(), effort)?;
-    stream_chat_inner(
-        http,
-        endpoint,
-        api_key,
-        model,
-        prompt,
-        Some(effort_wire(effort)?),
-    )
-    .await
+    let body = request(prompt, Some(effort_wire(effort)?), max_output_tokens);
+    send(http, endpoint, api_key, model, body, State::default()).await
 }
 
 fn effort_wire(effort: &ReasoningEffort) -> Result<serde_json::Value, Error> {
@@ -168,9 +164,26 @@ fn effort_wire(effort: &ReasoningEffort) -> Result<serde_json::Value, Error> {
     Ok(wire)
 }
 
-fn request<'a>(prompt: &'a str, wire: Option<serde_json::Value>) -> Request<'a> {
+/// Adds the output limit to the generation settings, when there is one.
+fn generation_config(
+    wire: Option<serde_json::Value>,
+    max_output_tokens: Option<NonZeroU32>,
+) -> Option<serde_json::Value> {
+    let Some(limit) = max_output_tokens else {
+        return wire;
+    };
+    let mut config = wire.unwrap_or_else(|| serde_json::json!({}));
+    config["maxOutputTokens"] = serde_json::json!(limit);
+    Some(config)
+}
+
+fn request<'a>(
+    prompt: &'a str,
+    wire: Option<serde_json::Value>,
+    max_output_tokens: Option<NonZeroU32>,
+) -> Request<'a> {
     Request {
-        generation_config: wire,
+        generation_config: generation_config(wire, max_output_tokens),
         tools: None,
         contents: [Input {
             role: "user",
@@ -179,32 +192,14 @@ fn request<'a>(prompt: &'a str, wire: Option<serde_json::Value>) -> Request<'a> 
     }
 }
 
-async fn stream_chat_inner(
-    http: &Client,
-    endpoint: &str,
-    api_key: &str,
-    model: &str,
-    prompt: &str,
-    wire: Option<serde_json::Value>,
-) -> Result<EventStream, Error> {
-    send(
-        http,
-        endpoint,
-        api_key,
-        model,
-        request(prompt, wire),
-        State::default(),
-    )
-    .await
-}
-
 pub async fn stream_with_tools(
     http: &Client,
     endpoint: &str,
     api_key: &str,
     input: ToolRequest<'_>,
+    max_output_tokens: Option<NonZeroU32>,
 ) -> Result<EventStream, Error> {
-    let mut body = request(input.prompt, None);
+    let mut body = request(input.prompt, None, max_output_tokens);
     body.tools = Some([tools::definitions(input.tools)?]);
     let state = State {
         calls: Some(tools::Calls::new(input.tools)),
@@ -248,6 +243,8 @@ async fn send(
 struct State {
     calls: Option<tools::Calls>,
     stopped: bool,
+    /// The candidate stopped at the output limit.
+    cut: bool,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
 }
@@ -272,7 +269,11 @@ impl State {
             let stop = match candidate.finish_reason.as_deref() {
                 None | Some("FINISH_REASON_UNSPECIFIED") => false,
                 Some("STOP") => true,
-                // MAX_TOKENS is a truncated result; safety and other stops are not success.
+                Some("MAX_TOKENS") => {
+                    self.cut = true;
+                    true
+                }
+                // Safety and other stops are not success.
                 Some(_) => return Err(STREAM_FAILED),
             };
             for part in candidate
@@ -283,6 +284,9 @@ impl State {
                 if let Some(call) = part.function_call {
                     if self.stopped || part.text.is_some() || part.thought {
                         return Err(STREAM_FAILED);
+                    }
+                    if self.cut {
+                        continue;
                     }
                     self.calls.as_mut().ok_or(STREAM_FAILED)?.push(call)?;
                 }
@@ -309,8 +313,9 @@ impl State {
             return Err(STREAM_FAILED);
         }
         let mut events = match self.calls.take() {
-            Some(calls) => calls.finish(),
-            None => VecDeque::new(),
+            // No function call of a cut answer is proposed, not even a complete one.
+            Some(calls) if !self.cut => calls.finish(),
+            _ => VecDeque::new(),
         };
         if self.input_tokens.is_some() || self.output_tokens.is_some() {
             events.push_back(StreamEvent::Usage(TokenUsage {
@@ -327,20 +332,29 @@ fn decode(
     state: State,
 ) -> EventStream {
     Box::pin(stream::try_unfold(
-        (Box::pin(source), state, VecDeque::new(), false),
-        |(mut source, mut state, mut pending, mut finished)| async move {
+        (
+            Box::pin(source),
+            state,
+            VecDeque::new(),
+            None::<Result<(), Error>>,
+        ),
+        |(mut source, mut state, mut pending, mut end)| async move {
             loop {
                 if let Some(event) = pending.pop_front() {
-                    return Ok(Some((event, (source, state, pending, finished))));
+                    return Ok(Some((event, (source, state, pending, end))));
                 }
-                if finished {
-                    return Ok(None);
+                if let Some(end) = end {
+                    return end.map(|()| None);
                 }
                 match source.next().await.transpose()? {
                     Some(payload) => pending = state.frame(&payload)?,
                     None => {
                         pending = state.finish()?;
-                        finished = true;
+                        end = Some(if state.cut {
+                            Err(Error::OutputLimitReached(PROVIDER))
+                        } else {
+                            Ok(())
+                        });
                     }
                 }
             }
@@ -429,13 +443,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn answer_that_reaches_the_limit_keeps_its_text_and_usage() {
+        assert_eq!(
+            fixture(&[
+                r#"{"candidates":[{"content":{"parts":[{"text":"cu"}]}}]}"#,
+                r#"{"candidates":[{"content":{"parts":[{"text":"t"}]},"finishReason":"MAX_TOKENS"}]}"#,
+                r#"{"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":2}}"#,
+            ])
+            .await,
+            [
+                Ok(StreamEvent::TextDelta("cu".into())),
+                Ok(StreamEvent::TextDelta("t".into())),
+                Ok(StreamEvent::Usage(TokenUsage {
+                    input_tokens: Some(9),
+                    output_tokens: Some(2)
+                })),
+                Err(Error::OutputLimitReached(PROVIDER)),
+            ]
+        );
+    }
+
+    #[test]
+    fn output_limit_uses_native_wire_shape() {
+        use inference_keel_http::conversation::Protocol;
+        use serde_json::json;
+        let limit = NonZeroU32::new(9000);
+        let effort = json!({"thinkingConfig":{"thinkingLevel":"HIGH"}});
+        for (wire, limit, expected) in [
+            (None, None, None),
+            (None, limit, Some(json!({"maxOutputTokens":9000}))),
+            (
+                Some(effort.clone()),
+                limit,
+                Some(json!({"thinkingConfig":{"thinkingLevel":"HIGH"},"maxOutputTokens":9000})),
+            ),
+        ] {
+            let text = serde_json::to_value(request("prompt", wire, limit)).unwrap();
+            assert_eq!(text.get("generationConfig"), expected.as_ref());
+        }
+        for (limit, expected) in [(None, None), (limit, Some(json!({"maxOutputTokens":9000})))] {
+            let turn = conversation::GenerateContentProtocol::body("fixture", &[], &[], limit);
+            let turn: serde_json::Value = serde_json::from_slice(&turn.unwrap()).unwrap();
+            assert_eq!(turn.get("generationConfig"), expected.as_ref());
+        }
+    }
+
+    #[tokio::test]
     async fn tests_blocked_truncated_and_error_payloads_without_leaking_raw_fields() {
         for invalid in [
             &[r#"{"promptFeedback":{"blockReason":"SAFETY","blockReasonMessage":"redact"}}"#][..],
             &[
                 r#"{"candidates":[{"finishReason":"SAFETY","content":{"parts":[{"text":"not emitted"}]}}]}"#,
             ][..],
-            &[r#"{"candidates":[{"finishReason":"MAX_TOKENS"}]}"#][..],
             &[r#"{"error":{"message":"redact"}}"#][..],
             &["[DONE]"][..],
             &[][..],
@@ -467,7 +526,9 @@ mod effort_wire_tests {
     fn selected_effort_uses_native_wire_shape() {
         let actual = effort_wire(&ReasoningEffort::Named("high".into())).unwrap();
         assert_eq!(actual, json!({"thinkingConfig":{"thinkingLevel":"HIGH"}}));
-        assert_optional_json_field("generationConfig", actual, |wire| request("prompt", wire));
+        assert_optional_json_field("generationConfig", actual, |wire| {
+            request("prompt", wire, None)
+        });
         assert_eq!(
             effort_wire(&ReasoningEffort::Toggle(false)),
             Err(Error::InvalidReasoningEffort(PROVIDER))
@@ -493,6 +554,7 @@ mod effort_http_tests {
                 "gemini-3-flash-preview",
                 "prompt",
                 &ReasoningEffort::Named("high".into()),
+                None,
             )
             .await
             .unwrap()
