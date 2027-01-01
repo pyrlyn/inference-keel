@@ -1,0 +1,6 @@
+data: {"candidates":[{"content":{"parts":[{"text":"Synthetic thought summary.","thought":true}],"role":"model"},"index":0}],"usageMetadata":{"promptTokenCount":38,"totalTokenCount":106,"promptTokensDetails":[{"modality":"TEXT","tokenCount":38}],"thoughtsTokenCount":68},"modelVersion":"gemini-2.5-flash","responseId":"fixture"}
+
+data: {"candidates":[{"content":{"parts":[{"text":"Synthetic thought summary.","thought":true}],"role":"model"},"index":0}],"usageMetadata":{"promptTokenCount":38,"totalTokenCount":206,"promptTokensDetails":[{"modality":"TEXT","tokenCount":38}],"thoughtsTokenCount":168},"modelVersion":"gemini-2.5-flash","responseId":"fixture"}
+
+data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"now","args":{}},"thoughtSignature":"fixture-signature"}],"role":"model"},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":38,"candidatesTokenCount":6,"totalTokenCount":212,"promptTokensDetails":[{"modality":"TEXT","tokenCount":38}],"thoughtsTokenCount":168},"modelVersion":"gemini-2.5-flash","responseId":"fixture"}
+
