@@ -24,3 +24,15 @@ or the canonical policy is unavailable for a policy-sensitive change, ask the ma
   a suitable model are available, supplement with opt-in live end-to-end
   tests; never put real credentials in tests or run metered requests by default.
 - Do not publish packages to crates.io until explicitly approved.
+
+## CI workflows
+
+`.github/workflows/ci.yml` and `ci-command.yml` are generated from the CUE package in `ci/cue`,
+which takes the shared rules from [pyrlyn/ci](https://github.com/pyrlyn/ci). Edit the CUE, never
+the YAML, and keep the commands in `docs/testing.md` the same as in the workflow:
+
+```bash
+bash ci/cue/gen.sh         # write the workflows
+bash ci/cue/gen.sh check   # fail when they differ
+bash ci/cue/gen.sh update  # take the newest pyrlyn/ci, then write them
+```
