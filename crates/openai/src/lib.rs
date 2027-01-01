@@ -4,6 +4,7 @@ use inference_keel_core::{
     Error, EventStream, Provider, ReasoningEffort, StreamEvent, TokenUsage, ToolRequest,
 };
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU32;
 
 pub mod conversation;
 mod tools;
@@ -16,6 +17,8 @@ struct Request<'a> {
     reasoning: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<serde_json::Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_output_tokens: Option<NonZeroU32>,
     model: &'a str,
     input: &'a str,
     stream: bool,
@@ -37,8 +40,19 @@ struct Envelope<'a> {
 #[derive(Deserialize)]
 struct CompletedResponse {
     status: Option<String>,
+    incomplete_details: Option<IncompleteDetails>,
     usage: Option<RawUsage>,
     output: Option<Vec<tools::Item>>,
+}
+
+#[derive(Deserialize)]
+struct IncompleteDetails {
+    reason: Option<String>,
+}
+
+/// OpenAI names the output limit and a full context window by the same reason.
+fn reached_limit(details: Option<&IncompleteDetails>) -> bool {
+    details.is_some_and(|details| details.reason.as_deref() == Some("max_output_tokens"))
 }
 
 #[derive(Deserialize)]
@@ -47,14 +61,25 @@ struct RawUsage {
     output_tokens: Option<u64>,
 }
 
+impl RawUsage {
+    fn normalized(&self) -> Option<TokenUsage> {
+        (self.input_tokens.is_some() || self.output_tokens.is_some()).then_some(TokenUsage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+        })
+    }
+}
+
 pub async fn stream_chat(
     http: &reqwest::Client,
     endpoint: &str,
     api_key: &str,
     model: &str,
     prompt: &str,
+    max_output_tokens: Option<NonZeroU32>,
 ) -> Result<EventStream, Error> {
-    stream_chat_inner(http, endpoint, api_key, model, prompt, None).await
+    let request = request(model, prompt, None, max_output_tokens);
+    send(http, endpoint, api_key, request, tools::Calls::default()).await
 }
 
 pub async fn stream_chat_with_effort(
@@ -64,24 +89,25 @@ pub async fn stream_chat_with_effort(
     model: &str,
     prompt: &str,
     effort: &ReasoningEffort,
+    max_output_tokens: Option<NonZeroU32>,
 ) -> Result<EventStream, Error> {
     let profile = reasoning_efforts(model);
     inference_keel_core::validate_reasoning_effort(PROVIDER, profile.as_ref(), effort)?;
-    stream_chat_inner(
-        http,
-        endpoint,
-        api_key,
-        model,
-        prompt,
-        Some(inference_keel_http::named_effort_json(PROVIDER, effort)?),
-    )
-    .await
+    let wire = inference_keel_http::named_effort_json(PROVIDER, effort)?;
+    let request = request(model, prompt, Some(wire), max_output_tokens);
+    send(http, endpoint, api_key, request, tools::Calls::default()).await
 }
 
-fn request<'a>(model: &'a str, prompt: &'a str, wire: Option<serde_json::Value>) -> Request<'a> {
+fn request<'a>(
+    model: &'a str,
+    prompt: &'a str,
+    wire: Option<serde_json::Value>,
+    max_output_tokens: Option<NonZeroU32>,
+) -> Request<'a> {
     Request {
         reasoning: wire,
         tools: None,
+        max_output_tokens,
         model,
         input: prompt,
         stream: true,
@@ -89,34 +115,17 @@ fn request<'a>(model: &'a str, prompt: &'a str, wire: Option<serde_json::Value>)
     }
 }
 
-async fn stream_chat_inner(
-    http: &reqwest::Client,
-    endpoint: &str,
-    api_key: &str,
-    model: &str,
-    prompt: &str,
-    wire: Option<serde_json::Value>,
-) -> Result<EventStream, Error> {
-    send(
-        http,
-        endpoint,
-        api_key,
-        request(model, prompt, wire),
-        tools::Calls::default(),
-    )
-    .await
-}
-
 pub async fn stream_with_tools(
     http: &reqwest::Client,
     endpoint: &str,
     api_key: &str,
     input: ToolRequest<'_>,
+    max_output_tokens: Option<NonZeroU32>,
 ) -> Result<EventStream, Error> {
     if input.prompt.trim().is_empty() {
         return Err(Error::EmptyPrompt);
     }
-    let mut request = request(input.model, input.prompt, None);
+    let mut request = request(input.model, input.prompt, None, max_output_tokens);
     request.tools = Some(tools::definitions(input.tools)?);
     send(
         http,
@@ -170,15 +179,15 @@ fn decode_with_calls(
             Box::pin(source),
             calls,
             std::collections::VecDeque::new(),
-            false,
+            None::<Result<(), Error>>,
         ),
-        |(mut source, mut calls, mut pending, mut terminated)| async move {
+        |(mut source, mut calls, mut pending, mut end)| async move {
             loop {
                 if let Some(event) = pending.pop_front() {
-                    return Ok(Some((event, (source, calls, pending, terminated))));
+                    return Ok(Some((event, (source, calls, pending, end))));
                 }
-                if terminated {
-                    return Ok(None);
+                if let Some(end) = end {
+                    return end.map(|()| None);
                 }
                 let failure = Error::StreamFailed(PROVIDER);
                 let payload = source.next().await.ok_or(failure)??;
@@ -219,18 +228,21 @@ fn decode_with_calls(
                         }
                         let finished = calls.finish(completed.output)?;
                         pending.extend(finished.into_iter().map(StreamEvent::ToolCall));
-                        if let Some(usage) = completed.usage
-                            && (usage.input_tokens.is_some() || usage.output_tokens.is_some())
-                        {
-                            pending.push_back(StreamEvent::Usage(TokenUsage {
-                                input_tokens: usage.input_tokens,
-                                output_tokens: usage.output_tokens,
-                            }));
+                        let usage = completed.usage.and_then(|usage| usage.normalized());
+                        pending.extend(usage.map(StreamEvent::Usage));
+                        end = Some(Ok(()));
+                    }
+                    "response.incomplete" => {
+                        let cut = event.response.ok_or(failure)?;
+                        if !reached_limit(cut.incomplete_details.as_ref()) {
+                            return Err(failure);
                         }
-                        terminated = true;
+                        // No function call of a cut answer is proposed, not even a complete one.
+                        let usage = cut.usage.and_then(|usage| usage.normalized());
+                        pending.extend(usage.map(StreamEvent::Usage));
+                        end = Some(Err(Error::OutputLimitReached(PROVIDER)));
                     }
                     "response.failed"
-                    | "response.incomplete"
                     | "response.refusal.delta"
                     | "response.refusal.done"
                     | "error" => return Err(failure),
@@ -304,7 +316,9 @@ mod tests {
         );
         for event in [
             r#"{"type":"response.failed","response":{"error":{"message":"private text"}}}"#,
-            r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#,
+            r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"content_filter"}}}"#,
+            r#"{"type":"response.incomplete","response":{"incomplete_details":null}}"#,
+            r#"{"type":"response.incomplete"}"#,
             r#"{"type":"error","message":"private text"}"#,
             r#"{"type":"response.refusal.delta","delta":"declined"}"#,
             r#"{"type":"response.refusal.done","refusal":"declined"}"#,
@@ -320,12 +334,45 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn answer_that_reaches_the_limit_keeps_its_text_and_usage() {
+        assert_eq!(
+            output(&[
+                r#"{"type":"response.output_text.delta","delta":"cut"}"#,
+                r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":12,"output_tokens":16}}}"#,
+            ])
+            .await,
+            [
+                Ok(StreamEvent::TextDelta("cut".into())),
+                Ok(StreamEvent::Usage(TokenUsage {
+                    input_tokens: Some(12),
+                    output_tokens: Some(16),
+                })),
+                Err(Error::OutputLimitReached(PROVIDER)),
+            ]
+        );
+    }
+
+    #[test]
+    fn output_limit_uses_native_wire_shape() {
+        use inference_keel_http::conversation::Protocol;
+        for limit in [None, NonZeroU32::new(9000)] {
+            let expected = limit.map(|limit| serde_json::json!(limit));
+            let text = serde_json::to_value(request("fixture", "prompt", None, limit)).unwrap();
+            assert_eq!(text.get("max_output_tokens"), expected.as_ref());
+            let turn = conversation::ResponsesProtocol::body("fixture", &[], &[], limit).unwrap();
+            let turn: serde_json::Value = serde_json::from_slice(&turn).unwrap();
+            assert_eq!(turn.get("max_output_tokens"), expected.as_ref());
+        }
+    }
+
     #[test]
     fn native_responses_request_enables_stream_but_not_response_storage() {
         assert_eq!(
             serde_json::to_value(Request {
                 reasoning: None,
                 tools: None,
+                max_output_tokens: None,
                 model: "test-model",
                 input: "synthetic prompt",
                 stream: true,
@@ -357,7 +404,7 @@ mod effort_wire_tests {
         .unwrap();
         assert_eq!(actual, json!({"effort":"high"}));
         assert_optional_json_field("reasoning", actual, |wire| {
-            request("fixture", "prompt", wire)
+            request("fixture", "prompt", wire, None)
         });
         assert_eq!(
             inference_keel_http::named_effort_json(PROVIDER, &ReasoningEffort::Toggle(false)),
@@ -392,6 +439,7 @@ data: {"type":"response.completed","response":{"status":"completed"}}
                 "gpt-6.3-astra",
                 "prompt",
                 &ReasoningEffort::Named("high".into()),
+                None,
             )
             .await
             .unwrap()

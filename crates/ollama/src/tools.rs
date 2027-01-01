@@ -89,6 +89,7 @@ pub(super) mod tests {
                     prompt: "prompt",
                     tools: &[definition()],
                 },
+                None,
             )
             .await
             .unwrap()
@@ -141,7 +142,6 @@ pub(super) mod tests {
         for suffix in [
             vec![],
             vec![json!({"error":"redacted"})],
-            vec![json!({"done":true,"done_reason":"length"})],
             vec![terminal(), json!({"error":"redacted"})],
         ] {
             let mut frames = vec![frame.clone()];
@@ -158,6 +158,25 @@ pub(super) mod tests {
             vec![json!({"type":"other","function":{"name":"find","arguments":{}}})],
         ] {
             assert_eq!(fixture(vec![calls(bad), terminal()]).await, [Err(FAILURE)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn answer_that_reaches_the_limit_never_proposes_its_calls() {
+        let ending = json!({"done":true,"done_reason":"length","eval_count":4});
+        let usage = Ok(StreamEvent::Usage(TokenUsage {
+            input_tokens: None,
+            output_tokens: Some(4),
+        }));
+        for frames in [
+            vec![ending.clone()],
+            // After a complete call: the answer may have had more of them.
+            vec![calls(vec![call(Some("a"), 1)]), ending],
+        ] {
+            assert_eq!(
+                fixture(frames).await,
+                [usage.clone(), Err(Error::OutputLimitReached(PROVIDER))]
+            );
         }
     }
 

@@ -33,6 +33,8 @@ The environment variables are the default. `Client::with_provider` takes a key a
 
 `list_models(provider)` lists the models exposed to your account or local installation; it does not invent missing capabilities. `reasoning_efforts(provider, model)` uses native metadata where available and verified per-model documentation otherwise. Use `stream_with_effort(provider, model, prompt, &effort)` to apply an advertised value; unknown or unsupported values fail explicitly.
 
+Use `Client::with_max_output_tokens` to set the output limit; without it Anthropic requests ask for at most 1024 tokens. A cut answer ends with `Error::OutputLimitReached`, see [Output limit](docs/providers.md#output-limit).
+
 The SDK uses native Rust implementations and does not route to a third-party
 proxy or infer the provider from the model name. Cloud examples transmit the
 prompt to your selected provider and may incur charges. No cloud request is

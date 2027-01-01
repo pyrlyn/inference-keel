@@ -100,6 +100,7 @@ mod tests {
                     prompt: "prompt",
                     tools: &[definition()],
                 },
+                None,
             )
             .await
             .unwrap()
@@ -147,7 +148,6 @@ mod tests {
         let call = json!({"functionCall":{"id":"call-a","name":"find","args":{}}});
         for suffix in [
             vec![],
-            vec![json!({"candidates":[{"finishReason":"MAX_TOKENS"}]})],
             vec![json!({"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL"}]})],
             vec![terminal(), json!({"error":{"message":"redacted"}})],
             vec![terminal(), parts(vec![call.clone()])],
@@ -170,6 +170,33 @@ mod tests {
             assert_eq!(
                 fixture(vec![parts(malformed), terminal()]).await,
                 [Err(STREAM_FAILED)]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn answer_that_reaches_the_limit_never_proposes_its_calls() {
+        let call = json!({"functionCall":{"id":"call-a","name":"find","args":{}}});
+        for frames in [
+            // After a complete call: the answer may have had more of them.
+            vec![
+                parts(vec![call.clone()]),
+                json!({"candidates":[{"finishReason":"MAX_TOKENS"}]}),
+            ],
+            vec![json!({"candidates":[{"content":{"parts":[call]},"finishReason":"MAX_TOKENS"}]})],
+            vec![json!({"candidates":[{"finishReason":"MAX_TOKENS"}]})],
+        ] {
+            let mut frames = frames;
+            frames.push(json!({"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":4}}));
+            assert_eq!(
+                fixture(frames).await,
+                [
+                    Ok(StreamEvent::Usage(TokenUsage {
+                        input_tokens: Some(7),
+                        output_tokens: Some(4),
+                    })),
+                    Err(Error::OutputLimitReached(crate::PROVIDER)),
+                ]
             );
         }
     }
