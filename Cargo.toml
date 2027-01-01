@@ -46,6 +46,8 @@ inference-keel-anthropic = { path = "crates/anthropic", optional = true }
 inference-keel-gemini = { path = "crates/gemini", optional = true }
 
 [dev-dependencies]
+inference-keel-test-support = { path = "crates/test-support" }
+serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [profile.dev]

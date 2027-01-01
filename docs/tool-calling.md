@@ -212,7 +212,8 @@ The serialized request and retained history are bounded at 4 MiB;
 the shared HTTP JSON reader caps responses at 8 MiB. The local conversation is
 not serializable, is not logged, and can be dropped when finished. It is not
 a guarantee about provider retention policy beyond the documented request
-setting. No arbitrary user-configurable endpoint, provider-hosted execution,
+setting. Requests go to the official endpoint unless the client was given
+[another one](architecture.md#keys-and-endpoints). No provider-hosted execution,
 built-in tools, or arbitrary new user turns are implemented here.
 
 ### Anthropic completed turns

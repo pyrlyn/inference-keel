@@ -39,6 +39,8 @@ pub enum Capability {
 #[non_exhaustive]
 pub enum Error {
     InitializationFailed,
+    /// The key or endpoint supplied for this provider cannot be used.
+    InvalidConfiguration(Provider),
     Unsupported {
         provider: Provider,
         capability: Capability,
@@ -64,6 +66,9 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InitializationFailed => f.write_str("could not initialize the inference client"),
+            Self::InvalidConfiguration(p) => {
+                write!(f, "supply a usable key and a secure endpoint for {p:?}")
+            }
             Self::Unsupported {
                 provider,
                 capability,

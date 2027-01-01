@@ -29,6 +29,8 @@ cargo run --features ollama --example stream -- ollama YOUR_INSTALLED_MODEL "Hel
 | `ollama-cloud` | Ollama Cloud usage and credit balance (read-only) | Explicit cloud API key |
 | `full` | All adapters and account features above | Only the chosen adapter's credentials |
 
+The environment variables are the default. `Client::with_provider` takes a key and an endpoint in code instead; see [Keys and endpoints](docs/architecture.md#keys-and-endpoints).
+
 `list_models(provider)` lists the models exposed to your account or local installation; it does not invent missing capabilities. `reasoning_efforts(provider, model)` uses native metadata where available and verified per-model documentation otherwise. Use `stream_with_effort(provider, model, prompt, &effort)` to apply an advertised value; unknown or unsupported values fail explicitly.
 
 Use `Client::with_max_output_tokens` to set the output limit; without it Anthropic requests ask for at most 1024 tokens. A cut answer ends with `Error::OutputLimitReached`, see [Output limit](docs/providers.md#output-limit).

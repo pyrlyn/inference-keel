@@ -550,7 +550,9 @@ dependencies = [
  "inference-keel-ollama",
  "inference-keel-ollama-cloud",
  "inference-keel-openai",
+ "inference-keel-test-support",
  "reqwest",
+ "serde_json",
  "tokio",
 ]
 
